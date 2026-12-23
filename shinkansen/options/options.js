@@ -4,10 +4,11 @@
 import { browser } from '../lib/compat.js';
 import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, DEFAULT_GLOSSARY_PROMPT, DEFAULT_SUBTITLE_SYSTEM_PROMPT, DEFAULT_FORBIDDEN_TERMS, isLegacyDefaultForbiddenTerms, TARGET_LANGUAGES, UI_LANGUAGES, getEffectiveSystemPrompt, getEffectiveSubtitleSystemPrompt, getEffectiveGlossaryPrompt, isPromptUnchangedFromDefault, isPromptUnchangedFromAnyTargetDefault, LOCAL_SETTINGS_KEYS, migrateLargeKeysToLocalIfNeeded, overlayLocalSettings, splitSettingsPatch } from '../lib/storage.js';
 import { formatTokens, formatUSD, formatMoney, parseUserNum, buildUsageCsvFilename, formatYmdHms, resolveDisplayCurrency } from '../lib/format.js';
-import { sanitizeImport as sanitizeImportImpl, importChangesCustomProviderOrigin, mergeImportOverCurrent, isDifferentOrigin, IMPORT_MERGE_KEYS } from './import-sanitize.js';
+import { sanitizeImport as sanitizeImportImpl, importChangesCustomProviderOrigin, mergeImportOverCurrent, isDifferentOrigin, IMPORT_MERGE_KEYS, SETTINGS_SYNC_KEYS, buildSyncSettings, parseSyncSettings } from './import-sanitize.js';
 import { isWorthNotifying, buildUpdateDownloadUrl } from '../lib/update-check.js'; // v1.6.5
 import { IS_MAS_BUILD, IS_IOS_BUILD } from '../lib/distribution.js';
 import { isTouchScreenDevice } from '../lib/platform.js';
+import { getDataConsent, CONSENT_CATEGORY } from '../lib/usage-sync.js';
 import { saveBlob } from '../lib/download.js';
 import { instapaperXAuth, hasInstapaperConsumerKeys } from '../lib/instapaper.js'; // 送到 Instapaper
 
@@ -1511,6 +1512,8 @@ function refreshUiLanguageDependents(dictLang) {
   _updateCurrencySectionVisibility();
   // opacity label / 字幕 prompt hint 是純動態 _t() 計算,applyI18n 不碰
   _renderToastOpacityLabel($('toastOpacity')?.value || 70);
+  if (_usageSyncStatus) { renderUsageSyncStatus(); loadUsageData(); } // 狀態列與裝置選單是動態組的字串
+  setSettingsSyncResult('ok', ''); // 上一次操作的結果是舊語言，清掉
   _renderFloatingOpacityLabel($('floatingIconOpacity')?.value || 70);
   updateYtPromptCostHint();
   // 網域術語表清單 / 面板標題的「（路徑範圍）」後綴跟上新語言
@@ -1719,6 +1722,11 @@ async function quiesceAutoSave() {
   if (_autoSaveTimer) { clearTimeout(_autoSaveTimer); _autoSaveTimer = null; }
   _savePending = false;
   while (_saveInFlight) { _savePending = false; await new Promise((r) => setTimeout(r, 20)); }
+}
+// 「存到伺服器」這類要用到最新設定的動作：把剛改、還沒寫入的先存完（跟 quiesceAutoSave 相反，那支是丟掉）
+async function flushAutoSave() {
+  if (_autoSaveTimer) { clearTimeout(_autoSaveTimer); _autoSaveTimer = null; await save(); }
+  while (_saveInFlight) await new Promise((r) => setTimeout(r, 20));
 }
 function markDirty() {
   scheduleAutoSave();
@@ -2124,6 +2132,131 @@ $('import-input').addEventListener('change', async (e) => {
   }
 });
 
+// ─── 跨裝置設定（存到自架伺服器 / 套用）─────────────────
+// 只在按按鈕時連線。內容的挑選與檢查在 import-sanitize.js，連線在 lib/usage-sync.js
+
+const SETTINGS_SYNC_BACKUP_KEY = 'settingsSyncBackup'; // 套用前的設定，含自訂模型憑證，所以只放 local
+const CP_CREDENTIAL_KEYS = ['customProviderApiKey', 'customProviderHeaders'];
+
+function setSettingsSyncResult(state, text) {
+  const el = $('settings-sync-result');
+  el.hidden = !text;
+  el.dataset.state = state;
+  el.textContent = text;
+}
+
+/** 有沒有連結伺服器、有沒有可以復原的備份 → 顯示哪些按鈕。只讀本機，不連線 */
+async function refreshSettingsSync() {
+  const [res, stored] = await Promise.all([
+    browser.runtime.sendMessage({ type: 'USAGE_SYNC_STATUS' }).catch(() => null),
+    browser.storage.local.get(SETTINGS_SYNC_BACKUP_KEY),
+  ]);
+  const connected = !!res?.status?.connected, hasBackup = !!stored[SETTINGS_SYNC_BACKUP_KEY];
+  $('settings-sync-unlinked').hidden = connected;
+  $('settings-sync-save').hidden = $('settings-sync-apply').hidden = !connected;
+  $('settings-sync-undo').hidden = !hasBackup;
+  $('settings-sync-actions').hidden = !connected && !hasBackup;
+}
+
+async function settingsSyncRequest(type, payload) {
+  const res = await browser.runtime.sendMessage({ type, payload });
+  if (res?.syncError) throw new Error(usageSyncErrorText(res.syncError));
+  if (!res?.ok) throw new Error(res?.error || _t('common.errorUnknown'));
+  return res;
+}
+
+/** 三顆按鈕共用：執行期間鎖住按鈕，fn 回傳成功訊息，回傳空值＝使用者取消 */
+async function runSettingsSync(fn) {
+  const buttons = $('settings-sync-actions').querySelectorAll('button');
+  for (const b of buttons) b.disabled = true;
+  setSettingsSyncResult('loading', _t('options.usageSync.connecting'));
+  try {
+    setSettingsSyncResult('ok', (await fn()) || '');
+  } catch (err) {
+    setSettingsSyncResult('fail', _t('options.settingsSync.failed', { error: err?.message || String(err) }));
+  } finally {
+    for (const b of buttons) b.disabled = false;
+    await refreshSettingsSync();
+  }
+}
+
+/** 目前的值（存在的 key 才會出現在結果裡，復原時才分得出「原本就沒有」） */
+async function snapshotSyncedSettings() {
+  const [sync, local] = await Promise.all([
+    browser.storage.sync.get(SETTINGS_SYNC_KEYS),
+    browser.storage.local.get([...LOCAL_SETTINGS_KEYS, ...CP_CREDENTIAL_KEYS]),
+  ]);
+  return { sync, local };
+}
+
+async function restoreSyncedSettings({ sync, local }) {
+  const missing = (keys, obj) => keys.filter((k) => !(k in obj));
+  await browser.storage.local.set(local);
+  await browser.storage.local.remove(missing([...LOCAL_SETTINGS_KEYS, ...CP_CREDENTIAL_KEYS], local));
+  await browser.storage.sync.remove(missing(SETTINGS_SYNC_KEYS, sync));
+  await browser.storage.sync.set(sync);
+}
+
+$('settings-sync-save').addEventListener('click', () => runSettingsSync(async () => {
+  await flushAutoSave();
+  const { remote } = await settingsSyncRequest('SETTINGS_SYNC_FETCH');
+  // 上次就是這台存的不必問；別台存的要讓使用者知道會蓋掉誰的
+  if (remote.settings && !remote.isOwn
+    && !confirm(_t('options.settingsSync.replaceConfirm', { device: remote.deviceName, time: fmtTime(remote.updatedAt) }))) return '';
+  const saved = await overlayLocalSettings(await browser.storage.sync.get(null));
+  await settingsSyncRequest('SETTINGS_SYNC_SAVE', { settings: buildSyncSettings(saved), baseRevision: remote.revision });
+  return _t('options.settingsSync.saved');
+}));
+
+$('settings-sync-apply').addEventListener('click', () => runSettingsSync(async () => {
+  const { remote } = await settingsSyncRequest('SETTINGS_SYNC_FETCH');
+  if (!remote.settings) throw new Error(_t('options.settingsSync.empty'));
+  const { clean, reset, warnings } = parseSyncSettings(remote.settings, _t, SC);
+  if (!Object.keys(clean).length) throw new Error(_t('options.settingsSync.invalid'));
+  if (!confirm(_t('options.settingsSync.applyConfirm', { device: remote.deviceName, time: fmtTime(remote.updatedAt) }))) return '';
+
+  await flushAutoSave(); // 剛改的也要進備份
+  const before = await snapshotSyncedSettings();
+  const merged = mergeImportOverCurrent(clean, before.sync);
+  // 端點換到別的主機：跟匯入設定檔同一套規則，先問，再清掉只該送往原端點的憑證
+  const fromUrl = before.sync.customProvider?.baseUrl ?? DEFAULT_SETTINGS.customProvider.baseUrl;
+  const endpointChanged = importChangesCustomProviderOrigin(fromUrl, merged);
+  if (endpointChanged && !confirm(_t('options.settingsSync.endpointConfirm', { url: merged.customProvider.baseUrl, from: fromUrl }))) return '';
+  const cpKeyCleared = endpointChanged && CP_CREDENTIAL_KEYS.some((k) => before.local[k]);
+
+  await browser.storage.local.set({ [SETTINGS_SYNC_BACKUP_KEY]: before });
+  try {
+    if (endpointChanged) await browser.storage.local.remove(CP_CREDENTIAL_KEYS);
+    const { syncPart, localPart } = splitSettingsPatch(merged);
+    await browser.storage.local.set(localPart);
+    await browser.storage.sync.set(syncPart);
+    await browser.storage.local.remove(reset.filter((k) => LOCAL_SETTINGS_KEYS.includes(k)));
+    await browser.storage.sync.remove(reset);
+  } catch (err) {
+    // 寫到一半失敗（例如超過同步空間上限）：整份退回，不留下一半新一半舊的設定
+    await restoreSyncedSettings(before);
+    await browser.storage.local.remove(SETTINGS_SYNC_BACKUP_KEY);
+    await load();
+    throw err;
+  }
+  await load();
+  return [
+    _t('options.settingsSync.applied'),
+    warnings.length ? _t('options.settingsSync.skipped', { warnings: warnings.join('\n') }) : '',
+    cpKeyCleared ? _t('options.io.importCpKeyCleared', { url: merged.customProvider.baseUrl }).trim() : '',
+  ].filter(Boolean).join('\n\n');
+}));
+
+$('settings-sync-undo').addEventListener('click', () => runSettingsSync(async () => {
+  const { [SETTINGS_SYNC_BACKUP_KEY]: backup } = await browser.storage.local.get(SETTINGS_SYNC_BACKUP_KEY);
+  if (!backup || !confirm(_t('options.settingsSync.undoConfirm'))) return '';
+  await quiesceAutoSave();
+  await restoreSyncedSettings(backup);
+  await browser.storage.local.remove(SETTINGS_SYNC_BACKUP_KEY);
+  await load();
+  return _t('options.settingsSync.undone');
+}));
+
 // v1.3.16 / v1.5.4: 平台偵測決定快捷鍵設定連結。
 // 用 runtime.getURL('') 的 prefix 精確區分 Chrome / Firefox / Safari，
 // 比 globalThis.chrome 偵測更可靠（Firefox 全域 chrome 不存在但 browser 在）。
@@ -2463,7 +2596,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
       // 切 usage tab 通常就是想看最新狀態，自動 bump 符合直覺；若 user 在 tab 內手動
       // 改 to（看歷史）不受影響（只在切進來那刻覆寫）。
       setDateTimeFields('usage-to', new Date());
-      loadUsageData();
+      openUsageTab();
     }
     // 切到 Log 頁時開始 polling
     if (btn.dataset.tab === 'log') startLogPolling();
@@ -2596,16 +2729,17 @@ async function loadUsageData() {
   // 同時載入彙總、圖表、明細
   // 批次 8 D5:補 try/catch——SW 未醒 / context 失效時 sendMessage reject,原本
   // unhandled rejection,用量分頁停在舊資料無提示(同檔 fetchLogs 有包,這條漏)
-  let statsRes, chartRes, recordsRes;
+  let statsRes, chartRes, recordsRes, devices, syncError;
   try {
     // 2026-09-14 批次 7 §6.3：三則訊息（stats / chart / records）改一則 QUERY_USAGE_PAGE，
     // 背景同一次 IndexedDB cursor 取齊；回傳結構拆回原三個變數，下方渲染邏輯不動
-    const pageRes = await browser.runtime.sendMessage({ type: 'QUERY_USAGE_PAGE', payload: { from, to, groupBy: currentGranularity } });
+    const pageRes = await browser.runtime.sendMessage({ type: 'QUERY_USAGE_PAGE', payload: { from, to, groupBy: currentGranularity, device: getUsageDevice() } });
     const ok = !!(pageRes && pageRes.ok);
     statsRes = { ok, stats: pageRes?.stats };
     chartRes = { ok, data: pageRes?.data };
     recordsRes = { ok, records: pageRes?.records };
     if (!ok) throw new Error(pageRes?.error || 'QUERY_USAGE_PAGE failed');
+    ({ devices, syncError } = pageRes);
   } catch (err) {
     if (reqId === _loadUsageDataReqId) {
       $('usage-total-cost').textContent = '—';
@@ -2618,6 +2752,8 @@ async function loadUsageData() {
 
   // v1.8.20: 期間有更新的 request 已發出 → 放棄這次 stale 結果
   if (reqId !== _loadUsageDataReqId) return;
+
+  renderUsageDevices(devices, syncError);
 
   // 彙總卡片
   if (statsRes?.ok) {
@@ -2807,7 +2943,8 @@ function renderTable(records) {
   const pageRecords = records.slice(startIdx, startIdx + USAGE_PAGE_SIZE);
 
   // AMO source review: usage records 來自本 extension 自己寫進 IndexedDB(usage-db.js）的計費紀錄，
-  // 所有 string 欄位渲染前都經 escapeHtml/escapeAttr，數字欄位是計算結果。無外部 user input 流入。
+  // 或使用者自架伺服器回傳的紀錄（usage-sync.js fromWire 逐欄檢查型別、網址只收 http(s)）。
+  // 所有 string 欄位渲染前都經 escapeHtml/escapeAttr，數字欄位是計算結果。
   tbody.innerHTML = pageRecords.map(r => {
     const isGoogle = r.engine === 'google';  // v1.4.0
     // v0.99: 思考 token 以 output 費率計費，加入明細計算
@@ -2822,7 +2959,12 @@ function renderTable(records) {
     const sourceTagHtml = r.source === 'glossary'
       ? `<span class="usage-source-tag">[${escapeHtml(_t('options.usage.sourceGlossary'))}] </span>`
       : '';
-    const title = sourceTagHtml + escapeHtml(r.title || _t('common.untitled'));
+    // 跨裝置檢視才有 deviceName；看全部裝置時標出是哪一台
+    const deviceTagHtml = r.deviceName && getUsageDevice() === 'all'
+      ? `<span class="usage-source-tag">[${escapeHtml(r.deviceName)}] </span>`
+      : '';
+    // 其他裝置預設只上傳網域，沒有標題時用網域頂上
+    const title = deviceTagHtml + sourceTagHtml + escapeHtml(r.title || r.domain || _t('common.untitled'));
     const urlDisplay = escapeHtml(shortenUrl(r.url || ''));
     const urlFull = escapeHtml(r.url || '');
     // v1.0.30: Gemini implicit cache hit rate（Google Translate 不適用）
@@ -2936,7 +3078,7 @@ function applyUsageSearch() {
   if (q) {
     filtered = filtered.filter(r =>
       (r.title || '').toLowerCase().includes(q) ||
-      (r.url || '').toLowerCase().includes(q));
+      (r.url || r.domain || '').toLowerCase().includes(q));
   }
   if (modelFilter) {
     filtered = filtered.filter(r => (r.model || '') === modelFilter);
@@ -3012,7 +3154,7 @@ $('usage-reload')?.addEventListener('click', () => {
 // 匯出 CSV
 $('usage-export-csv').addEventListener('click', async () => {
   const { from, to } = getUsageDateRange();
-  const res = await browser.runtime.sendMessage({ type: 'EXPORT_USAGE_CSV', payload: { from, to } });
+  const res = await browser.runtime.sendMessage({ type: 'EXPORT_USAGE_CSV', payload: { from, to, device: getUsageDevice() } });
   if (!res?.ok) { alert(_t('options.usage.exportFailed', { error: res?.error || _t('common.errorUnknown') })); return; }
   const blob = new Blob([res.csv], { type: 'text/csv;charset=utf-8' });
   await saveBlob(blob, buildUsageCsvFilename(from, to), { t: _t });
@@ -3020,13 +3162,178 @@ $('usage-export-csv').addEventListener('click', async () => {
 
 // 清除紀錄
 $('usage-clear').addEventListener('click', async () => {
-  if (!confirm(_t('options.usage.clearConfirm'))) return;
+  // 清單含伺服器上的紀錄時，清除後已上傳的仍會列出，要先講明，否則看起來像沒清掉
+  if (!confirm(_t(getUsageDevice() ? 'options.usage.clearConfirmSynced' : 'options.usage.clearConfirm'))) return;
   const res = await browser.runtime.sendMessage({ type: 'CLEAR_USAGE' });
   if (res?.ok) {
     loadUsageData();
   } else {
     alert(_t('options.usage.clearFailed', { error: res?.error || _t('common.errorUnknown') }));
   }
+});
+
+// ─── 跨裝置用量（lib/usage-sync.js）───────────────────────
+let _usageSyncStatus = null;
+// Firefox 的傳輸同意狀態。要先查好：permissions.request 必須在點擊當下呼叫，前面不能有 await
+let _dataConsent = null;
+
+// 目前要看哪台：'' ＝只看本機（沒連結、或伺服器不支援查詢）；'all' ＝全部；其他＝裝置 id
+function getUsageDevice() {
+  if (!_usageSyncStatus?.connected || !_usageSyncStatus.canQuery) return '';
+  return $('usage-device-filter').value || 'all';
+}
+
+function usageSyncErrorText(error) {
+  // key 寫成完整字面值：字串引用檢查（jest i18n-key-references）才掃得到
+  const KEYS = {
+    BAD_URL: 'options.usageSync.err.BAD_URL',
+    NEED_HTTPS: 'options.usageSync.err.NEED_HTTPS',
+    NEED_TOKEN: 'options.usageSync.err.NEED_TOKEN',
+    NEED_NAME: 'options.usageSync.err.NEED_NAME',
+    NETWORK: 'options.usageSync.err.NETWORK',
+    AUTH: 'options.usageSync.err.AUTH',
+    NOT_USAGE_SERVER: 'options.usageSync.err.NOT_USAGE_SERVER',
+    TOO_MANY: 'options.usageSync.err.TOO_MANY',
+    NOT_CONNECTED: 'options.settingsSync.unlinked',
+    NO_SETTINGS: 'options.settingsSync.err.NO_SETTINGS',
+    CONFLICT: 'options.settingsSync.err.CONFLICT',
+  };
+  // 三顆按鈕只有這顆會跳同意視窗，直接寫出它目前的名稱
+  if (error.code === 'CONSENT') return _t('options.usageSync.err.CONSENT', { button: $('usage-sync-connect').textContent });
+  if (Object.hasOwn(KEYS, error.code)) return _t(KEYS[error.code]);
+  return _t('options.usageSync.err.SERVER', { error: error.message || error.code });
+}
+
+function renderUsageDevices(devices, syncError) {
+  const sel = $('usage-device-filter');
+  const warning = $('usage-sync-warning');
+  sel.hidden = !getUsageDevice();
+  warning.hidden = !syncError;
+  if (syncError) warning.textContent = _t('options.usageSync.queryFailed', { error: usageSyncErrorText(syncError) });
+  if (sel.hidden) return;
+  // 連不上時 devices 只有這台；保留原本的清單，選到的裝置才不會被改掉
+  if (devices && !(syncError && sel.options.length)) {
+    const current = sel.value;
+    sel.replaceChildren(new Option(_t('options.usageSync.allDevices'), 'all'));
+    for (const d of devices) {
+      sel.add(new Option(d.id === _usageSyncStatus.deviceId ? _t('options.usageSync.thisDevice', { name: d.name }) : d.name, d.id));
+    }
+    if ([...sel.options].some((o) => o.value === current)) sel.value = current;
+  }
+}
+
+// 新裝置的預設名稱，例如「Mac Chrome」；使用者可以改
+function defaultDeviceName() {
+  const ua = navigator.userAgent;
+  const os = /iPhone/.test(ua) ? 'iPhone'
+    : /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? 'iPad'
+    : /Macintosh/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /CrOS/.test(ua) ? 'Chromebook' : 'Linux';
+  const app = /Edg/.test(ua) ? 'Edge' : /Firefox/.test(ua) ? 'Firefox' : /Chrome/.test(ua) ? 'Chrome' : 'Safari';
+  return `${os} ${app}`;
+}
+
+function setUsageSyncResult(state, text) {
+  const el = $('usage-sync-result');
+  el.hidden = !text;
+  el.dataset.state = state;
+  el.textContent = text;
+}
+
+// 狀態列：錯誤優先，其次還沒送完的筆數，最後是上次成功時間
+function renderUsageSyncStatus() {
+  const st = _usageSyncStatus;
+  const btn = $('usage-sync-connect');
+  btn.dataset.i18n = st.connected ? 'options.usageSync.update' : 'options.usageSync.connect'; // 切介面語言時 applyI18n 才不會改回「連結」
+  btn.textContent = _t(btn.dataset.i18n);
+  $('usage-sync-now').hidden = $('usage-sync-disconnect').hidden = $('usage-sync-page').hidden = !st.connected;
+  if (st.connected) $('usage-sync-page-link').href = st.url; // 已存的網址（正規化過、只會是 http(s)），不是輸入框裡還沒存的
+  $('usage-sync-token').placeholder = st.connected ? _t('options.usageSync.tokenKept') : '';
+  if (!st.connected) return setUsageSyncResult('ok', '');
+  if (st.error) return setUsageSyncResult('fail', _t('options.usageSync.uploadFailed', { error: usageSyncErrorText(st.error), count: st.pending }));
+  if (st.pending) return setUsageSyncResult('loading', _t('options.usageSync.pending', { count: st.pending }));
+  const done = st.lastSuccessAt ? _t('options.usageSync.connectedAt', { time: fmtTime(st.lastSuccessAt) }) : _t('options.usageSync.connected');
+  setUsageSyncResult('ok', done + (st.canQuery ? '' : _t('options.usageSync.noQuery')));
+}
+
+/** 重讀狀態。fillForm：同時把已存的值填回表單（開分頁時；輸入到一半不要蓋掉） */
+async function refreshUsageSync(fillForm) {
+  let res = null;
+  try { res = await browser.runtime.sendMessage({ type: 'USAGE_SYNC_STATUS' }); } catch (_) { /* 讀不到就當沒連結 */ }
+  if (!res?.ok || !res.status) return;
+  _usageSyncStatus = res.status;
+  refreshSettingsSync(); // 剛連結或解除連結，設定分頁的按鈕要跟著變
+  if (fillForm) {
+    $('usage-sync-url').value = res.status.url;
+    $('usage-sync-token').value = '';
+    $('usage-sync-name').value = res.status.deviceName || defaultDeviceName();
+    $('usage-sync-share-url').checked = res.status.shareUrl;
+  }
+  renderUsageSyncStatus();
+}
+
+// 上傳在背景進行；送完之前每秒更新一次筆數，離開分頁或出錯就停
+let _usageSyncPollTimer = null;
+function pollUsageSync() {
+  clearTimeout(_usageSyncPollTimer);
+  if (!_usageSyncStatus?.connected || !_usageSyncStatus.pending || _usageSyncStatus.error) return;
+  _usageSyncPollTimer = setTimeout(async () => {
+    if (!$('tab-usage').classList.contains('active')) return;
+    await refreshUsageSync(false);
+    pollUsageSync();
+  }, 1000);
+}
+
+/** 進用量分頁：先知道有沒有連結才能決定查本機還是全部裝置；有連結就順便把沒送完的送出 */
+async function openUsageTab() {
+  _dataConsent = await getDataConsent().catch(() => null);
+  await refreshUsageSync(true);
+  loadUsageData();
+  if (_usageSyncStatus?.connected && _usageSyncStatus.pending) uploadUsageNow();
+}
+
+async function uploadUsageNow() {
+  if (_usageSyncStatus?.pending) setUsageSyncResult('loading', _t('options.usageSync.pending', { count: _usageSyncStatus.pending }));
+  await browser.runtime.sendMessage({ type: 'USAGE_SYNC_NOW' }).catch(() => null);
+  await refreshUsageSync(false);
+}
+
+$('usage-device-filter').addEventListener('change', loadUsageData);
+
+$('usage-sync-connect').addEventListener('click', async () => {
+  const btn = $('usage-sync-connect');
+  btn.disabled = true;
+  if (_dataConsent !== null) {
+    if (!_dataConsent) setUsageSyncResult('loading', _t('options.usageSync.consentPrompt'));
+    // 已同意過的會直接回 true，不會再跳視窗
+    _dataConsent = await browser.permissions.request({ data_collection: [CONSENT_CATEGORY] }).catch(() => false);
+    if (!_dataConsent) {
+      btn.disabled = false;
+      return setUsageSyncResult('fail', usageSyncErrorText({ code: 'CONSENT' }));
+    }
+  }
+  setUsageSyncResult('loading', _t('options.usageSync.connecting'));
+  const res = await browser.runtime.sendMessage({ type: 'USAGE_SYNC_CONNECT', payload: {
+    url: $('usage-sync-url').value,
+    token: $('usage-sync-token').value,
+    deviceName: $('usage-sync-name').value,
+    shareUrl: $('usage-sync-share-url').checked,
+  } }).catch((err) => ({ ok: false, error: err?.message }));
+  btn.disabled = false;
+  const error = res?.syncError || (res?.ok ? null : { code: 'INTERNAL', message: res?.error || _t('common.errorUnknown') });
+  if (error) return setUsageSyncResult('fail', usageSyncErrorText(error));
+  await refreshUsageSync(true);
+  pollUsageSync();
+  loadUsageData();
+});
+
+$('usage-sync-now').addEventListener('click', uploadUsageNow);
+
+$('usage-sync-disconnect').addEventListener('click', async () => {
+  if (!confirm(_t('options.usageSync.disconnectConfirm'))) return;
+  await browser.runtime.sendMessage({ type: 'USAGE_SYNC_DISCONNECT' }).catch(() => null);
+  $('usage-device-filter').replaceChildren();
+  await refreshUsageSync(true);
+  loadUsageData();
 });
 
 // ═══════════════════════════════════════════════════════════
@@ -3343,3 +3650,4 @@ $('log-tbody').addEventListener('click', (e) => {
 // ─── 初始化 ──────────────────────────────────────────────
 initUsageDateRange();
 load();
+refreshSettingsSync();

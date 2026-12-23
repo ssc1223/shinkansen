@@ -10,12 +10,12 @@ The name *Shinkansen* (新幹線, "bullet train") evokes a fast, smooth, frictio
 
 ## Recent major updates
 
+- **Usage across devices** — see what you spend on translation on your computers, phone and browsers in one place. The data is kept on a [Shinkansen-Usage](https://github.com/jimmysu0309/Shinkansen-Usage) server you host yourself; Cloudflare's free plan is enough.
 - **Find & replace in the translation editor** — in on-page translation editing, the document translation editor and EPUB preview, replace one match at a time or all at once, with undo; swapping an English word for a Chinese one also removes the leftover spaces around it.
 - **Custom models connect directly to Anthropic** — set the Base URL to `https://api.anthropic.com/v1` and use a Claude model name as the model ID.
 - **Simplified → Traditional conversion closer to Taiwan usage** — keeps 台 in its common Taiwan form, switches to full-width parentheses and 「」 quotes inside Chinese sentences, and fixes about 1K word-boundary mis-conversions (更复杂 → 更複雜, no longer 更復雜).
 - **Cheaper re-translation** — translating again after restoring, content a page loads later, and author-name lists are no longer billed twice; slow models now get up to 45 seconds per batch instead of being cut off and billed for nothing.
 - **X (Twitter) video subtitles** — videos with auto-generated captions are translated into your target language when played with sound, styled and positioned like X's native captions; muted autoplay videos in the timeline are skipped and cost nothing.
-- **iOS / iPadOS version** is now on the [App Store](https://apps.apple.com/tw/app/shinkansen-web-translator/id6776958298) — Safari extension with multi-finger touch translate and the floating button, ready out of the box. iPad and iPhone (in landscape) can also translate documents.
 
 ## Why Shinkansen
 
@@ -49,6 +49,7 @@ We stress-tested Shinkansen on the English Wikipedia article for *Taiwan* (nearl
 - **Full-text glossary consistency** (off by default): especially useful for long articles with many proper nouns. Automatically ensures the same name or term is translated consistently throughout. Details in "Glossary consistency" below.
 - **Translation cache + live cost report**: two-layer caching (local cache + Gemini implicit cache). After translation, the toast shows live cache hit rate and actual cost saved. Details in "Translation cache and cost calculation" below.
 - **Usage tracking**: every translation's token count and cost is logged, with charts and CSV export.
+- **Usage across devices** (off by default): combine the usage of several devices on a server you host yourself, see the total or a single device, and carry your settings to other devices. Details in "Usage across devices" below.
 - **Edit translations**: after a page is translated, you can directly edit the translated text on the page — handy for cleaning up before printing PDFs or letting Readwise Reader pick it up.
 - **Send to Instapaper**: save the whole translated article to your own Instapaper account via the Instapaper API — what gets saved is the translation you see, not the original. Unlike Instapaper's standard save (which stores the URL and lets the server re-fetch the original article), Shinkansen uploads the translated content directly, so you can re-read the translated version later.
 - **Cross-tab translation continuity**: after triggering translation in tab A, opening a link from A in a new tab B (with Cmd-click on Mac / Ctrl-click on Windows / `target="_blank"` / `window.open`) automatically translates B with the same preset. Multi-level: B opens C, C inherits too.
@@ -280,6 +281,33 @@ If every paragraph hits the local cache (e.g., re-translating a page you just tr
 
 Every translation's token usage, cost, and cache hit rate is logged and viewable in the "Usage history" tab in settings. Records are stored locally and cover that device only; if the same API key is used on several devices, the amount shown on any one of them will be lower than your actual bill — check Gemini API Spend for the total.
 
+To see all your devices together, see "Usage across devices" below.
+
+## Usage across devices
+
+If you use Shinkansen on a computer, a phone or several browsers, you can combine their usage and see how much you spent in total, on which device and with which models. This is off by default and needs a server you host yourself. The data stays in your own account and the developer cannot see it.
+
+1. **Set up the server**: the easiest way is to paste a short prompt from the [Shinkansen-Usage guide](https://github.com/jimmysu0309/Shinkansen-Usage/blob/main/README.en.md) into an AI tool and let it deploy to Cloudflare for you. You can also follow the guide and deploy with a button yourself. Cloudflare's free plan is enough
+2. **Link each device**: in settings, open "Usage history" → "Usage across devices", enter the server address, the token and a device name, then press "Link". The token is a password you chose when setting up the server. It is not your API key, and it is the same on every device
+3. **View usage**: once linked, "Usage history" lets you choose all devices or a single one. Totals, chart, records and CSV export follow your choice. To delete the data a device has uploaded, open the server address in a browser, enter the token and press "Delete" next to that device
+
+Records already on the device are uploaded when you link it. New usage is uploaded automatically within about a minute.
+
+**What is uploaded**: time, domain, model, token counts, estimated cost and segment count. Full addresses and titles are sent only if you turn that option on. API keys, source text and translations are never uploaded.
+
+### Settings across devices
+
+Once linked to a server, you can also carry your settings from one device to another, for example from Chrome on your computer to Safari on your iPhone. In settings, under "Settings across devices":
+
+1. Press "Save to server" on the device that is set up the way you like
+2. Press "Apply settings from server" on the other device. Its settings are replaced as a whole; press "Undo last apply" to go back
+
+Settings are sent only when you press a button; nothing syncs automatically. Translation engines and models, prompts, glossaries, forbidden terms and auto-translated sites are included. API keys, shortcuts, touch gestures, the floating button and the Instapaper link stay on each device. The server keeps only the latest copy, which you can delete on the server page.
+
+If you are told that the server does not support storing settings yet, update it as described in the [Shinkansen-Usage guide](https://github.com/jimmysu0309/Shinkansen-Usage/blob/main/README.en.md#problems).
+
+If you prefer not to use Cloudflare, you can build your own server from the public [API document](https://github.com/jimmysu0309/Shinkansen-Usage/blob/main/docs/API.md).
+
 ## Custom glossary
 
 In the "Glossary" tab in settings, you can pin specific source terms to your preferred translations. For example, force "Arrow" to always translate as "艾蘿" instead of "箭頭", or specifically as "乙太翠雀之箭" on DC Comics-related sites.
@@ -288,7 +316,7 @@ The glossary has two layers: "Global" applies to all sites; "Domain-specific" on
 
 The custom glossary takes priority over auto glossary consistency. During translation, glossary instructions are placed at the very end of the system prompt — the position the LLM weights most heavily. After editing the glossary, no need to manually clear the cache; Shinkansen invalidates old entries automatically.
 
-The custom glossary and the blocked-word list are stored locally in your browser (not subject to the browser sync quota of 8KB per item, so hundreds of entries fit) and are not synced across devices; to move them to another device use "Import / Export settings" on the settings page — the backup file includes both lists.
+The custom glossary and the blocked-word list are stored locally in your browser (not subject to the browser sync quota of 8KB per item, so hundreds of entries fit) and are not synced across devices; to move them to another device use "Import / Export settings" or "Settings across devices" on the settings page — both include the two lists.
 
 ## Custom models (OpenAI-compatible endpoints)
 
@@ -357,7 +385,7 @@ Off by default. Recommended only for articles where precision matters (e.g., lon
 
 ## Current version
 
-v2.8.2 — full feature list and specs in [SPEC.md](SPEC.md) (Traditional Chinese only).
+v2.8.5 — full feature list and specs in [SPEC.md](SPEC.md) (Traditional Chinese only).
 
 ## License
 
