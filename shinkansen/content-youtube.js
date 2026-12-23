@@ -1534,6 +1534,24 @@
       return { action: 'switch-to-native', track: p1, reason: 'p1-switch-to-native' };
     }
 
+    // P1.7: 原音就是目標語（口說語 base 相同，zh-Hant 原音對 zh-TW / zh-CN target 皆算），
+    // 卻沒有「明確標示目標語」的字幕軌（P1 沒命中）→ 不翻譯、不開字幕。
+    // 必須排在 P1.5 之前：聽得懂原音就不需要字幕，只標 `zh`（分不出繁簡）的軌也不該為此打開 CC
+    // （實測 iYyxlQdX_ys：zh-Hant 原音 + `zh` 手動軌 + en 配音 ASR，舊順序先命中 P1.5 把字幕打開）。
+    // 典型：中文影片開了 YouTube 自動配音，字幕軌只剩英文配音的 ASR（實測 yQvJM7PsMnc：
+    // 音軌 zh-Hant 原音 + en-US 自動配音，字幕軌只有 en ASR）。舊行為把唯一 ASR 當原音
+    // 切過去再翻回中文 = 白燒 token 得到二手譯文。
+    // 只認 YouTube 明示（acont=original / 單一音軌）的原音語言：多音軌影片退「預設音軌」時
+    // 會依觀看者語言指向配音，不可據以判斷。
+    const h = hints || {};
+    if (h.originalAudioLangExplicit === true && typeof h.originalAudioLang === 'string' && h.originalAudioLang) {
+      const audioBase = h.originalAudioLang.toLowerCase().split('-')[0];
+      const targetBase = String(targetLanguage || '').toLowerCase().split('-')[0];
+      if (audioBase && audioBase === targetBase) {
+        return { action: 'skip-source-is-target', sourceLanguage: h.originalAudioLang, reason: 'p1c-original-audio-is-target', sourceVia: 'audio-lang' };
+      }
+    }
+
     // P1.5: 模糊 base-lang 原生候選(zh-TW / zh-CN target 的 `zh` 軌,手動優先於 ASR)。
     // metadata 分不出繁簡,不能走 'switch-to-native'(單語 caller 會盲目 stop,若軌
     // 實際是簡中就留一版沒翻的簡中);改回 'switch' 切過去,由下游
@@ -1556,22 +1574,6 @@
           return { action: 'noop', track: p1b, sourceLanguage: p1b.languageCode, reason: 'p1b-ambiguous-native-active' };
         }
         return { action: 'switch', track: p1b, sourceLanguage: p1b.languageCode, reason: 'p1b-ambiguous-native' };
-      }
-    }
-
-    // P1.7: 原音就是目標語（口說語 base 相同，zh-Hant 原音對 zh-TW / zh-CN target 皆算），
-    // 卻沒有任何目標語字幕軌（P1 / P1.5 都沒命中）→ 不翻譯、不開字幕。
-    // 典型：中文影片開了 YouTube 自動配音，字幕軌只剩英文配音的 ASR（實測 yQvJM7PsMnc：
-    // 音軌 zh-Hant 原音 + en-US 自動配音，字幕軌只有 en ASR）。舊行為把唯一 ASR 當原音
-    // 切過去再翻回中文 = 白燒 token 得到二手譯文。
-    // 只認 YouTube 明示（acont=original / 單一音軌）的原音語言：多音軌影片退「預設音軌」時
-    // 會依觀看者語言指向配音，不可據以判斷。
-    const h = hints || {};
-    if (h.originalAudioLangExplicit === true && typeof h.originalAudioLang === 'string' && h.originalAudioLang) {
-      const audioBase = h.originalAudioLang.toLowerCase().split('-')[0];
-      const targetBase = String(targetLanguage || '').toLowerCase().split('-')[0];
-      if (audioBase && audioBase === targetBase) {
-        return { action: 'skip-source-is-target', sourceLanguage: h.originalAudioLang, reason: 'p1c-original-audio-is-target', sourceVia: 'audio-lang' };
       }
     }
 
@@ -4128,7 +4130,7 @@
   }
 
   // ─── CC 按鈕監聽:暫停 / 續翻送 API ─────────────────────────
-  // 使用者按關 CC 不應該繼續燒 token。MutationObserver 監聽 .ytp-subtitles-button
+  // 使用者按關 CC 不應該繼續燒 token。MutationObserver 監聽 CC 按鈕（_findCcButton）
   // 的 aria-pressed 屬性:
   //   true  → false  : YT.ccPaused = true,onVideoTimeUpdate / RateChange / Seeked 直接 return
   //   false → true   : YT.ccPaused = false,把 translatedUpToMs 對齊當前 currentTime 的視窗起點
@@ -4136,14 +4138,39 @@
   //                    跳過中間)
   // 註:forceSubtitleReload 自動點開 CC 也會走這裡,流程一致(關 → 開 = 從暫停恢復)。
 
-  function _observeCcButton() {
+  // 桌面播放器的 CC 按鈕有兩代：舊版 .ytp-subtitles-button；新版 class 改為
+  // ytmClosedCaptioningButton*（沒有 .ytp-subtitles-button），兩代都以 aria-pressed 表示開關。
+  // 只給「讀 CC 開關狀態」用。forceSubtitleReload / _turnOffCcIfOn 在新版刻意維持走
+  // player API bridge（實測可用），不改成點按鈕。
+  function _findCcButton() {
+    return document.querySelector('.ytp-subtitles-button') ||
+      document.querySelector('#movie_player button[class*="ClosedCaption"][aria-pressed]');
+  }
+
+  // 按鈕可能比翻譯啟動晚出現（新版控制列由前端框架後掛），找不到時有界重試
+  let _ccButtonRetryTimer = 0;
+  function _clearCcButtonRetry() {
+    clearTimeout(_ccButtonRetryTimer);
+    _ccButtonRetryTimer = 0;
+  }
+
+  function _observeCcButton(retries = 20) {
     const YT = SK.YT;
+    _clearCcButtonRetry();
     if (YT._ccButtonObserver) {
       YT._ccButtonObserver.disconnect();
       YT._ccButtonObserver = null;
     }
-    const btn = document.querySelector('.ytp-subtitles-button');
-    if (!btn) return;
+    const btn = _findCcButton();
+    if (!btn) {
+      if (retries > 0) {
+        _ccButtonRetryTimer = setTimeout(() => {
+          _ccButtonRetryTimer = 0;
+          if (SK.YT.active) _observeCcButton(retries - 1);
+        }, 1000);
+      }
+      return;
+    }
     YT.ccPaused = btn.getAttribute('aria-pressed') !== 'true';
     // 啟動時若 CC 是關的,立即套用隱藏 class(避免之前殘留的 caption-window 中文字幕在
     // 翻譯啟動瞬間又被看到)
@@ -4341,7 +4368,7 @@
     }
     // sync ccPaused 從 CC button 當下 aria-pressed,避免 stale 旗標擋住後續
     // onVideoTimeUpdate / onVideoSeeked(_observeCcButton 的 MutationObserver 偶爾 race)
-    const ccBtn = document.querySelector('.ytp-subtitles-button');
+    const ccBtn = _findCcButton();
     if (ccBtn) YT.ccPaused = ccBtn.getAttribute('aria-pressed') !== 'true';
     SK.sendLog('info', 'youtube', 'CLEAR_CACHE: in-memory translation state reset', {
       videoId: YT.videoId,
@@ -4462,6 +4489,19 @@
     YT.observer = new MutationObserver((mutations) => {
       for (const m of mutations) {
         for (const node of m.addedNodes) {
+          if (node.nodeType === Node.TEXT_NODE) {
+            // YouTube 會跨 cue 沿用同一個 segment 元素。該元素若已被我們清空（多行 cue 的後續行，
+            // captionMap 值為 ''），下一句是「在既有 segment 內新增文字節點」：沒有新元素、
+            // 也沒有 characterData，漏接的話原文會整句留在畫面上（每隔一句壞一次）。
+            // 內容等於我們最後注入的快照 = 自己寫入觸發的回呼，跳過（譯文剛好等於別行原文時
+            // 才不會被當成原文再查一次表）。
+            const seg = m.target;
+            if (seg.classList?.contains('ytp-caption-segment') &&
+                _injectedSegmentText.get(seg) !== seg.textContent) {
+              replaceSegmentEl(seg);
+            }
+            continue;
+          }
           if (node.nodeType !== Node.ELEMENT_NODE) continue;
           if (node.classList.contains('ytp-caption-segment')) {
             replaceSegmentEl(node);
@@ -4611,6 +4651,7 @@
       YT._ccButtonObserver.disconnect();
       YT._ccButtonObserver = null;
     }
+    _clearCcButtonRetry();
     _clearMwebCcRetry(); // mweb auto-CC 重試排程一併停掉
     _clearPopupDefer();  // issue #68：等 popup 收起的延後重載一併停掉
     _setCcPausedHidingMode(false);
@@ -4716,7 +4757,7 @@
       //        translateWindowFrom(line 586 自動觸發)→ captionMap 寫入 → _applyBilingualMode
       //        在 caption 非 target 時自動藏 native + 顯示 overlay
       //        順帶 fire 一次提示 toast 告訴使用者「要看雙語請從 CC 選單切」
-      // skip-source-is-target：原音就是目標語、又沒有目標語字幕軌（只剩配音 ASR 等）→
+      // skip-source-is-target：原音就是目標語、又沒有明確標示目標語的字幕軌（只剩 `zh` 模糊軌 / 配音 ASR 等）→
       // 單雙語都停止，並把開著的字幕關掉（顯示配音 ASR 對看原音的使用者沒用）
       if (action === 'skip-source-is-target') {
         SK.sendLog('info', 'youtube', 'activation skipped (original audio already in target, no target caption track)');
