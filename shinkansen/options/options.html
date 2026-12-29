@@ -180,6 +180,7 @@
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（$0.30 / $2.50）</option>
               <option value="gemini-3-flash-preview">gemini-3-flash-preview（$0.50 / $3.00）</option>
               <option value="gemini-3.8-flash">gemini-3.8-flash（$0.75 / $3.75）</option>
+              <option value="gemini-helium">gemini-helium（$1.50 / $7.50）</option>
             </select>
           </label>
         </div>
@@ -211,6 +212,7 @@
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（$0.30 / $2.50）</option>
               <option value="gemini-3-flash-preview">gemini-3-flash-preview（$0.50 / $3.00）</option>
               <option value="gemini-3.8-flash">gemini-3.8-flash（$0.75 / $3.75）</option>
+              <option value="gemini-helium">gemini-helium（$1.50 / $7.50）</option>
             </select>
           </label>
         </div>
@@ -242,6 +244,7 @@
               <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite（$0.30 / $2.50）</option>
               <option value="gemini-3-flash-preview">gemini-3-flash-preview（$0.50 / $3.00）</option>
               <option value="gemini-3.8-flash">gemini-3.8-flash（$0.75 / $3.75）</option>
+              <option value="gemini-helium">gemini-helium（$1.50 / $7.50）</option>
             </select>
           </label>
         </div>
@@ -443,7 +446,7 @@
          _updateCurrencySectionVisibility 在 init / UI 語言切換時控制 hidden。 -->
     <section id="currency-section">
       <h2 data-i18n="options.currency.heading">金額顯示幣值</h2>
-      <p class="muted" data-i18n="options.currency.intro">影響翻譯完成通知、工具列圖示累計、用量明細分頁的金額顯示。內部計價仍以美金為基準，只在顯示時換算</p>
+      <p class="muted" data-i18n="options.currency.intro">影響翻譯完成通知、工具列圖示累計、用量紀錄分頁的金額顯示。內部計價仍以美金為基準，只在顯示時換算</p>
       <div class="currency-options">
         <label><input type="radio" name="displayCurrency" value="USD"><span data-i18n="options.currency.usd">USD（美金）</span></label>
         <label><input type="radio" name="displayCurrency" value="TWD" checked><span data-i18n="options.currency.twd">TWD（台幣）</span></label>
@@ -481,7 +484,7 @@
 
     <section>
       <h2 data-i18n="options.reset.heading">回復預設設定</h2>
-      <p class="muted" data-i18n-html="options.reset.intro.html">將所有設定（模型、參數、計價、網域規則、系統提示等）還原為預設值。<strong>API Key 會被保留</strong>，不需要重填。翻譯快取與累計使用統計也不會受影響（請點工具列圖示分別點「清除快取」與「重置統計」處理）</p>
+      <p class="muted" data-i18n-html="options.reset.intro.html">將所有設定（模型、參數、計價、網域規則、系統提示等）還原為預設值。<strong>API Key 會被保留</strong>，不需要重填。翻譯快取與累計使用統計也不會受影響（翻譯快取可在工具列圖示選單清除）</p>
       <button id="reset-defaults" class="secondary" data-i18n="options.reset.button">回復預設設定</button>
     </section>
 
@@ -550,6 +553,16 @@
           <input type="number" id="override-flash38-input" step="0.01" min="0" placeholder="0.75" data-i18n-attr-aria-label="options.gemini.pricing.override.flash38InputAria" aria-label="Flash 3.8 input 覆蓋">
           <input type="number" id="override-flash38-output" step="0.01" min="0" placeholder="3.75" data-i18n-attr-aria-label="options.gemini.pricing.override.flash38OutputAria" aria-label="Flash 3.8 output 覆蓋">
           <input type="number" id="override-flash38-discount" step="1" min="0" max="100" placeholder="90" data-i18n-attr-aria-label="options.gemini.pricing.override.flash38DiscountAria" aria-label="Flash 3.8 cache hit discount %" class="cached-discount-input">
+        </div>
+        <div class="model-pricing-row" data-model="gemini-helium">
+          <div class="model-pricing-label">
+            <strong>Helium</strong>
+            <small class="muted model-id">gemini-helium</small>
+            <small class="muted" data-i18n="options.gemini.pricing.helium.builtin">內建 $1.50 / $7.50</small>
+          </div>
+          <input type="number" id="override-helium-input" step="0.01" min="0" placeholder="1.50" data-i18n-attr-aria-label="options.gemini.pricing.override.heliumInputAria" aria-label="Helium input 覆蓋">
+          <input type="number" id="override-helium-output" step="0.01" min="0" placeholder="7.50" data-i18n-attr-aria-label="options.gemini.pricing.override.heliumOutputAria" aria-label="Helium output 覆蓋">
+          <input type="number" id="override-helium-discount" step="1" min="0" max="100" placeholder="95" data-i18n-attr-aria-label="options.gemini.pricing.override.heliumDiscountAria" aria-label="Helium cache hit discount %" class="cached-discount-input">
         </div>
       </div>
       <p class="muted" style="font-size: 12px; margin-top: 6px;" data-i18n-html="options.gemini.pricing.cachedDiscountHint.html">
@@ -1060,7 +1073,7 @@
         <p class="muted" id="usage-empty" hidden data-i18n="options.usage.empty">此期間沒有翻譯紀錄</p>
       </div>
 
-      <nav class="usage-pagination" id="usage-pagination" hidden data-i18n-attr-aria-label="options.usage.paginationAria" aria-label="用量明細分頁">
+      <nav class="usage-pagination" id="usage-pagination" hidden data-i18n-attr-aria-label="options.usage.paginationAria" aria-label="用量紀錄分頁">
         <button id="usage-page-prev" class="secondary" type="button" data-i18n="options.usage.pagePrev">上一頁</button>
         <span class="usage-page-info muted" id="usage-page-info"></span>
         <button id="usage-page-next" class="secondary" type="button" data-i18n="options.usage.pageNext">下一頁</button>

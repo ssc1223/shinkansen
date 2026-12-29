@@ -3,7 +3,7 @@
 
 import { browser } from './lib/compat.js';
 import { IS_IOS_BUILD } from './lib/distribution.js'; // Phase 2: host app 設定橋接只在 iOS build 走 native messaging
-import { modelDropsSamplingParams, translateBatch, extractGlossary, extractTermRenderings, translateBatchStream, summarizeArticle } from './lib/gemini.js';
+import { modelDropsSamplingParams, pickThinkingConfig, translateBatch, extractGlossary, extractTermRenderings, translateBatchStream, summarizeArticle } from './lib/gemini.js';
 import { translateBatch as translateBatchCustom, extractGlossary as extractGlossaryCustom, parseExtraHeaders, buildRequestHeaders, resolveEndpointUrl, buildRequestBody, parseResponseBody } from './lib/openai-compat.js'; // v1.5.7
 import { translateGoogleBatch } from './lib/google-translate.js';
 import { getSettingsCached, setSettings, cleanupLegacySyncKeys, DEFAULT_SUBTITLE_SYSTEM_PROMPT, DEFAULT_ASR_SUBTITLE_SYSTEM_PROMPT, DEFAULT_DOC_SYSTEM_PROMPT, DOC_INLINE_MARKER_INSTRUCTION, getEffectiveSystemPrompt, getEffectiveSubtitleSystemPrompt, getEffectiveAsrSubtitleSystemPrompt, getEffectiveDocSystemPrompt, getEffectiveGlossaryPrompt, LANG_LABELS, isPromptUnchangedFromAnyTargetDefault, DEFAULT_SETTINGS } from './lib/storage.js';
@@ -105,7 +105,20 @@ try {
   });
 } catch (_) { /* alarms 不可用環境 */ }
 
-browser.alarms?.create('update-check', { periodInMinutes: 60 * 24 });
+// 週期性 alarm：已經存在就不重建。alarms.create 同名會覆蓋並把倒數歸零——service worker 閒置
+// 約 30 秒就回收，每次冷啟動都重建的話，24 小時的週期永遠等不到觸發（只剩 sw-init / onStartup
+// 兩條在跑）。先 alarms.get，不存在（首次安裝、或瀏覽器重啟後被清掉）或週期與預期不同才 create。
+async function _ensurePeriodicAlarm(name, periodInMinutes) {
+  try {
+    if (!browser.alarms) return;
+    let existing = null;
+    try { existing = await browser.alarms.get(name); } catch (_) { existing = null; }
+    if (existing && existing.periodInMinutes === periodInMinutes) return;
+    await browser.alarms.create(name, { periodInMinutes });
+  } catch (_) { /* alarms 不可用環境 */ }
+}
+
+_ensurePeriodicAlarm('update-check', 60 * 24);
 _registerAlarm('update-check', () => {
   checkForUpdate().catch(err => debugLog('warn', 'update-check', 'alarm check failed', { error: err.message }));
 });
@@ -126,7 +139,7 @@ browser.runtime.onStartup?.addListener(() => {
   refreshExchangeRate().catch(err => debugLog('warn', 'exchange-rate', 'onStartup fetch failed', { error: err.message }));
 });
 
-browser.alarms?.create('exchange-rate-fetch', { periodInMinutes: 60 * 24 });
+_ensurePeriodicAlarm('exchange-rate-fetch', 60 * 24);
 _registerAlarm('exchange-rate-fetch', () => {
   refreshExchangeRate().catch(err => debugLog('warn', 'exchange-rate', 'alarm fetch failed', { error: err.message }));
 });
@@ -152,7 +165,7 @@ usageSync.resumeSync().catch(err => debugLog('warn', 'system', 'usage sync resum
 // 「預設模型」對映：四指 tap / Alt+S / 工具列按鈕全走 translatePresets slot 2，
 // 所以把選的 engine+model 寫進 slot 2 那組 preset（不是切 autoTranslateSlot）。
 const HOST_MODEL_PRESETS = {
-  flash:  { engine: 'gemini', model: 'gemini-3.8-flash' },
+  flash:  { engine: 'gemini', model: 'gemini-helium' },
   lite:   { engine: 'gemini', model: 'gemini-3.1-flash-lite' },
   google: { engine: 'google', model: null },
 };
@@ -519,10 +532,120 @@ async function clearTranslatedBadge(tabId) {
   }
 }
 
+// v1.5.4（sticky 與紅點的逐 frame 記錄共用）: storage.session 是 Chrome 102+ / Firefox 129+ 才有的 in-memory storage。
+// 舊版 Firefox（< 129）沒有此 API → fallback 到 storage.local（會 disk-persist，
+// 但 onCreated/onRemoved listener 會自動同步，stale 資料風險可接受）。
+// Chrome 端 storage.session 一定存在 → 行為跟修改前完全一致，效能 0 影響。
+const _stickyStorage = (browser.storage && browser.storage.session) ?? browser.storage.local;
+
+// ─── 紅點（badge）的逐 frame 記錄 ──────────────────────────────────────
+// 紅點是「分頁層級」的事實：這個分頁裡有沒有任何 frame 顯示著譯文。content script 以
+// all_frames 注入後每個 frame 各自送 SET_BADGE_TRANSLATED / CLEAR_BADGE，若只看 tabId，
+// 任何一個 frame 的 CLEAR（晚載 iframe 的初始化、沒有內容的 iframe 收到廣播、iframe 內換頁）
+// 都會把頂層已翻譯的紅點清掉。這裡記下「哪些 frame 目前亮著」，紅點 = 集合非空：
+//   - SET：把送出的 frame 加進集合
+//   - CLEAR：只移除送出的 frame；集合空了才真的清紅點
+//   - CLEAR 帶 reset（頂層文件初始化＝整頁換新，舊的子 frame 全數不存在）：整個分頁歸零
+// 與 sticky 同樣存 storage.session，service worker 休眠重啟後不遺失（遺失的話 iframe 的
+// CLEAR 會看到空集合而誤清頂層紅點）。
+const translatedFrames = new Map(); // tabId → Set<frameId>
+let _badgeFramesHydratingPromise = null;
+
+function hydrateBadgeFrames() {
+  if (_badgeFramesHydratingPromise) return _badgeFramesHydratingPromise;
+  _badgeFramesHydratingPromise = (async () => {
+    try {
+      const { translatedFrames: saved } = await _stickyStorage.get('translatedFrames');
+      if (saved && typeof saved === 'object') {
+        for (const [tabId, frames] of Object.entries(saved)) {
+          if (Array.isArray(frames) && frames.length > 0) translatedFrames.set(Number(tabId), new Set(frames));
+        }
+      }
+    } catch (err) {
+      debugLog('warn', 'system', 'hydrateBadgeFrames failed', { error: err.message });
+    }
+  })();
+  return _badgeFramesHydratingPromise;
+}
+
+async function persistBadgeFrames() {
+  try {
+    const obj = {};
+    translatedFrames.forEach((frames, tabId) => { obj[tabId] = [...frames]; });
+    await _stickyStorage.set({ translatedFrames: obj });
+  } catch (err) {
+    debugLog('warn', 'system', 'persistBadgeFrames failed', { error: err.message });
+  }
+}
+
+// 已經不存在的 frame（翻譯後被頁面移除的 iframe，來不及送 CLEAR）從集合剔除，
+// 否則頂層還原後紅點會被一個不存在的 frame 永久撐著。API 不可用時保留原集合
+async function pruneGoneFrames(tabId, frames) {
+  if (!browser.webNavigation?.getAllFrames) return;
+  try {
+    const live = await browser.webNavigation.getAllFrames({ tabId });
+    if (!Array.isArray(live)) return;
+    const liveIds = new Set(live.map((f) => f.frameId));
+    for (const id of [...frames]) if (!liveIds.has(id)) frames.delete(id);
+  } catch (_) { /* 分頁已關等，保留原集合 */ }
+}
+
+// SET / CLEAR 依到達順序逐筆處理：兩者內部都有數個 await（storage、action API），
+// 同一個 frame「開始翻譯 SET → 沒有內容 CLEAR」相隔只有幾 ms，交錯執行會讓先到的 SET
+// 最後才畫紅點，留下集合已空卻亮著的紅點
+let _badgeQueue = Promise.resolve();
+function enqueueBadgeOp(fn) {
+  const p = _badgeQueue.then(fn, fn);
+  _badgeQueue = p.catch(() => {});
+  return p;
+}
+const markFrameTranslated = (sender) => enqueueBadgeOp(() => _markFrameTranslated(sender));
+const unmarkFrameTranslated = (sender, opts) => enqueueBadgeOp(() => _unmarkFrameTranslated(sender, opts));
+
+async function _markFrameTranslated(sender) {
+  const tabId = sender?.tab?.id;
+  if (tabId == null) return;
+  await hydrateBadgeFrames();
+  let frames = translatedFrames.get(tabId);
+  if (!frames) { frames = new Set(); translatedFrames.set(tabId, frames); }
+  frames.add(sender.frameId || 0);
+  await persistBadgeFrames();
+  await setTranslatedBadge(tabId);
+}
+
+async function _unmarkFrameTranslated(sender, { reset = false } = {}) {
+  const tabId = sender?.tab?.id;
+  if (tabId == null) return;
+  await hydrateBadgeFrames();
+  const frameId = sender.frameId || 0;
+  const frames = translatedFrames.get(tabId);
+  if (reset && frameId === 0) {
+    if (frames) { translatedFrames.delete(tabId); await persistBadgeFrames(); }
+    await clearTranslatedBadge(tabId);
+    return;
+  }
+  if (frames) {
+    frames.delete(frameId);
+    if (frames.size > 0) await pruneGoneFrames(tabId, frames);
+    if (frames.size === 0) translatedFrames.delete(tabId);
+    await persistBadgeFrames();
+  }
+  if (!translatedFrames.has(tabId)) await clearTranslatedBadge(tabId);
+}
+
+function forgetBadgeFrames(tabId) {
+  return enqueueBadgeOp(async () => {
+    await hydrateBadgeFrames();
+    if (!translatedFrames.delete(tabId)) return;
+    await persistBadgeFrames();
+  });
+}
+
 // 分頁重新導航時自動清掉 badge(SPA 同站導航除外，需依賴 content.js 重新通知）
 browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading' && changeInfo.url) {
     clearTranslatedBadge(tabId);
+    forgetBadgeFrames(tabId).catch(() => {});
   }
 });
 
@@ -614,14 +737,20 @@ browser.contextMenus?.onClicked?.addListener(async (info, tab) => {
 // 按任意 preset 快速鍵在已翻譯狀態 → restorePage → STICKY_CLEAR 只清當前 tab。
 // 持久化於 chrome.storage.session,service worker 休眠重啟後仍保留。
 
+// 對分頁的所有 frame 廣播 TRANSLATE_PRESET（tabs.sendMessage 不帶 frameId = 全 frame）。
+// 瀏覽器層快速鍵、iOS 多指手勢、頁面內入口（BROADCAST_PRESET）共用這一條派送。回傳是否送出
+// nonce：頁面內入口帶來的識別碼，原樣帶回，讓發起的 frame 認出自己已先處理過的那一次
+function broadcastPreset(tabId, slot, force = false, nonce = null) {
+  if (tabId == null) return false;
+  const payload = force ? { slot, force: true } : { slot };
+  if (typeof nonce === 'string' && nonce) payload.nonce = nonce;
+  browser.tabs.sendMessage(tabId, { type: 'TRANSLATE_PRESET', payload }).catch(() => {});
+  return true;
+}
+
 const stickyTabs = new Map(); // tabId → slot (number)
 let _stickyHydratingPromise = null;
 
-// v1.5.4: storage.session 是 Chrome 102+ / Firefox 129+ 才有的 in-memory storage。
-// 舊版 Firefox（< 129）沒有此 API → fallback 到 storage.local（會 disk-persist，
-// 但 onCreated/onRemoved listener 會自動同步，stale 資料風險可接受）。
-// Chrome 端 storage.session 一定存在 → 行為跟修改前完全一致，效能 0 影響。
-const _stickyStorage = (browser.storage && browser.storage.session) ?? browser.storage.local;
 
 // v1.6.19: 用 promise lock 取代 boolean flag——舊版在 `_stickyHydrated = true`
 // 與 `await storage.get` 之間第二個 caller 直接 return，但 Map 還空，結果
@@ -660,6 +789,7 @@ browser.tabs.onRemoved.addListener(async (tabId) => {
   // storage 內的 entry 清不掉（Firefox storage.local fallback 時 entry 跨重啟持久，
   // 重啟後 tab ID 重配可能對到無關新 tab → 誤觸發自動翻譯）。
   await hydrateStickyTabs();
+  forgetBadgeFrames(tabId).catch(() => {});
   if (!stickyTabs.has(tabId)) return;
   stickyTabs.delete(tabId);
   await persistStickyTabs();
@@ -690,6 +820,30 @@ async function _handleAsrSubtitleBatch(payload, sender, cacheTag, namespace) {
     false, false,
     // §3.6-4：ASR prompt 無使用者 override（不進 _p）；temperature 沿用字幕預設值判「非預設才進 key」
     { temperatureDefault: DEFAULT_SETTINGS.ytSubtitle.temperature });
+}
+
+// 影片 ASR 自動字幕走自訂 Provider 的 handler 產生器（YouTube / Drive / X 三個入口共用，
+// 只差 cacheTag）。與上面 Gemini 版 _handleAsrSubtitleBatch 對齊：
+//   - 沿用 customProvider 的 baseUrl / model / apiKey / pricing / thinking 等設定
+//   - systemPrompt 強制覆寫成 ASR 專用版（JSON 時間戳模式跟一般逐條字幕規則不同，不讀使用者
+//     自訂的 ytSubtitle.systemPrompt），依 target 切 universal / zh-TW 版
+//   - temperature 沿用 ytSubtitle.temperature
+//   - 不套用固定術語表 / 黑名單（ASR prompt 已內含禁用詞規則，且 JSON 包裝增加術語注入難度）
+//   - §3.6-4：ASR prompt 無使用者 override（不進 _p）；temperature 以字幕預設值判「非預設才進 key」
+function customAsrSubtitleHandler(cacheTag) {
+  return {
+    async: true,
+    handler: async (payload, sender) => {
+      const s = await getSettingsCached();
+      const yt = s.ytSubtitle || {};
+      const overrides = {
+        systemPrompt: getEffectiveAsrSubtitleSystemPrompt(s.targetLanguage, payload?.sourceLanguage || 'en'),
+        temperature: yt.temperature ?? 0.1,
+      };
+      return handleTranslateCustom(payload, sender, cacheTag, overrides, false, false,
+        { temperatureDefault: DEFAULT_SETTINGS.ytSubtitle.temperature });
+    },
+  };
 }
 
 // v2.0.53:文件翻譯批次的 fetch 逾時（TRANSLATE_DOC_BATCH* 兩個 handler 共用）。
@@ -942,8 +1096,9 @@ const messageHandlers = {
             { frameId: 0 },
           );
         } catch (e) {
-          // top frame 可能還沒 listener(commit 2 才接），這層先記 log
-          debugLog('info', 'drive', 'top frame relay no listener (expected pre-commit-2)', {
+          // top frame 的 content-drive.js 還沒掛上 listener（頁面剛載入 / 分頁已導走）時 sendMessage
+          // 會 reject；字幕資料這一輪送不到，只記 log，不當成 handler 失敗
+          debugLog('info', 'drive', 'top frame relay failed (no listener in top frame)', {
             error: e?.message || String(e),
           });
         }
@@ -988,8 +1143,8 @@ const messageHandlers = {
         + (extraPrompt ? '\n\n' + extraPrompt : '')
         + DOC_INLINE_MARKER_INSTRUCTION;
       const overrides = { systemInstruction: effectivePrompt };
-      // v2.0.53:文件批次逾時 120s——每批可達 50 段長文,輸出遠超網頁翻譯的 15s
-      // 假設(日文書實例:850 段逾時失敗,abort 的請求 Google 端照樣計費)。
+      // v2.0.53：文件批次逾時 120s——每批可達 50 段長文，輸出遠超網頁翻譯的預設逾時
+      //（FETCH_TIMEOUT_MS，現為 45s；當時是 15s。日文書實例：850 段逾時失敗，abort 的請求 Google 端照樣計費）。
       // 逾時重試降為 1 次:120s 還逾時代表批太大,重複燒同尺寸請求 = 4 倍計費
       // 0 產出,交 translate-doc/translate.js 對切重試縮批處理
       overrides.fetchTimeoutMs = DOC_FETCH_TIMEOUT_MS;
@@ -1027,6 +1182,8 @@ const messageHandlers = {
         DOC_FETCH_TIMEOUT_MS / 1000,
         (typeof userTimeoutSec === 'number' && userTimeoutSec > 0) ? userTimeoutSec : 0,
       );
+      // 同 TRANSLATE_DOC_BATCH：逾時重試 1 次，逾時代表批太大，交 translate.js 對切縮批
+      overrides.timeoutRetries = 1;
       if (typeof td.temperature === 'number' && Number.isFinite(td.temperature)) {
         overrides.temperature = td.temperature;
       }
@@ -1076,56 +1233,14 @@ const messageHandlers = {
         { customPrompt: customPromptForKey(yt.systemPrompt, getEffectiveSubtitleSystemPrompt) });
     },
   },
-  // YouTube ASR 自動字幕走自訂 Provider 時的入口。沿用 customProvider 的
-  // baseUrl / model / apiKey / pricing / thinking 等設定，但 systemPrompt 強制覆寫成
-  // DEFAULT_ASR_SUBTITLE_SYSTEM_PROMPT(JSON timestamp 模式跟一般逐條字幕規則不同，
-  // 不讀使用者自訂的 ytSubtitle.systemPrompt — 跟 Gemini 路徑 _handleAsrSubtitleBatch 對齊)。
-  // cache key '_oc_yt_asr' 區隔：跟 Gemini ASR('_yt_asr')/ 自訂一般字幕（'_oc_yt'）互不污染。
-  // 同樣不套用固定術語表 / 黑名單（ASR prompt 已內含禁用詞規則，且 JSON 包裝術語注入麻煩)。
-  TRANSLATE_ASR_SUBTITLE_BATCH_CUSTOM: {
-    async: true,
-    handler: async (payload, sender) => {
-      const s = await getSettingsCached();
-      const yt = s.ytSubtitle || {};
-      const overrides = {
-        // P1: 自訂 Provider ASR 路徑同 Gemini ASR,依 target 切 universal/zh-TW prompt
-        systemPrompt: getEffectiveAsrSubtitleSystemPrompt(s.targetLanguage, payload?.sourceLanguage || 'en'),
-        temperature: yt.temperature ?? 0.1,
-      };
-      return handleTranslateCustom(payload, sender, '_oc_yt_asr', overrides, false, false,
-        { temperatureDefault: DEFAULT_SETTINGS.ytSubtitle.temperature });
-    },
-  },
-  // Drive 影片 ASR 字幕走自訂 Provider 時的入口。跟 TRANSLATE_ASR_SUBTITLE_BATCH_CUSTOM
-  // 結構對齊(共用 ASR JSON timestamp prompt + parseAsrResponse),只差 cache key '_oc_drive_yt_asr'
-  // 避免跟 YouTube('_oc_yt_asr')及 Gemini Drive ASR('_drive_yt_asr')互相污染。
-  TRANSLATE_DRIVE_ASR_SUBTITLE_BATCH_CUSTOM: {
-    async: true,
-    handler: async (payload, sender) => {
-      const s = await getSettingsCached();
-      const yt = s.ytSubtitle || {};
-      const overrides = {
-        systemPrompt: getEffectiveAsrSubtitleSystemPrompt(s.targetLanguage, payload?.sourceLanguage || 'en'),
-        temperature: yt.temperature ?? 0.1,
-      };
-      return handleTranslateCustom(payload, sender, '_oc_drive_yt_asr', overrides, false, false,
-        { temperatureDefault: DEFAULT_SETTINGS.ytSubtitle.temperature });
-    },
-  },
-  // 2026-10-19:X 影片 ASR 字幕走自訂 Provider（cache key '_oc_x_asr'，結構同 Drive 版）
-  TRANSLATE_X_ASR_SUBTITLE_BATCH_CUSTOM: {
-    async: true,
-    handler: async (payload, sender) => {
-      const s = await getSettingsCached();
-      const yt = s.ytSubtitle || {};
-      const overrides = {
-        systemPrompt: getEffectiveAsrSubtitleSystemPrompt(s.targetLanguage, payload?.sourceLanguage || 'en'),
-        temperature: yt.temperature ?? 0.1,
-      };
-      return handleTranslateCustom(payload, sender, '_oc_x_asr', overrides, false, false,
-        { temperatureDefault: DEFAULT_SETTINGS.ytSubtitle.temperature });
-    },
-  },
+  // 影片 ASR 自動字幕走自訂 Provider 的三個入口（YouTube / Drive / X）。流程完全相同，只差
+  // cache key 分區——共用 customAsrSubtitleHandler（定義與說明在本表下方）。
+  //   '_oc_yt_asr'        YouTube（與 Gemini ASR '_yt_asr'、自訂一般字幕 '_oc_yt' 互不污染）
+  //   '_oc_drive_yt_asr'  Drive 影片（與 Gemini Drive ASR '_drive_yt_asr' 互不污染）
+  //   '_oc_x_asr'         X 影片（2026-10-19）
+  TRANSLATE_ASR_SUBTITLE_BATCH_CUSTOM: customAsrSubtitleHandler('_oc_yt_asr'),
+  TRANSLATE_DRIVE_ASR_SUBTITLE_BATCH_CUSTOM: customAsrSubtitleHandler('_oc_drive_yt_asr'),
+  TRANSLATE_X_ASR_SUBTITLE_BATCH_CUSTOM: customAsrSubtitleHandler('_oc_x_asr'),
   // v1.6.1: 使用者點 toast 內「下載」連結或「×」時，標記今日已顯示更新提示（每日節流）
   UPDATE_NOTICE_DISMISSED: {
     async: true,
@@ -1217,11 +1332,23 @@ const messageHandlers = {
   },
   SET_BADGE_TRANSLATED: {
     async: true,
-    handler: (_, sender) => setTranslatedBadge(sender?.tab?.id),
+    handler: (_, sender) => markFrameTranslated(sender),
   },
+  // payload.reset（頂層文件初始化時帶）：整個分頁歸零；其餘只移除送出的那個 frame
   CLEAR_BADGE: {
     async: true,
-    handler: (_, sender) => clearTranslatedBadge(sender?.tab?.id),
+    handler: (payload, sender) => unmarkFrameTranslated(sender, { reset: payload?.reset === true }),
+  },
+  // 頁面內的觸發入口（自訂快速鍵、懸浮按鈕）→ 轉成與瀏覽器層快速鍵 / 工具列選單同一條
+  // 全 frame 廣播。這些入口若直接呼叫自己那個 frame 的翻譯函式，只有一個 frame 會動，
+  // 之後再用廣播入口時各 frame 的翻譯 / 還原狀態就錯開了。force 見 content.js handleTranslatePreset
+  BROADCAST_PRESET: {
+    async: false,
+    handler: (payload, sender) => {
+      const slot = Number(payload?.slot);
+      if (!Number.isInteger(slot) || slot < 1) throw new Error('invalid slot');
+      if (!broadcastPreset(sender?.tab?.id, slot, payload?.force === true, payload?.nonce)) throw new Error('no tab id');
+    },
   },
   // iOS 四指 tap（content-touch.js）→ 轉發 TRANSLATE_PRESET slot 2（主要預設），
   // 跟 commands onCommand 的 Alt+S（translate-preset-0 → slot 2）完全同一條派送
@@ -1230,9 +1357,7 @@ const messageHandlers = {
   FOUR_FINGER_TAP: {
     async: false,
     handler: (_, sender) => {
-      const tabId = sender?.tab?.id;
-      if (tabId == null) return;
-      browser.tabs.sendMessage(tabId, { type: 'TRANSLATE_PRESET', payload: { slot: 2 } }).catch(() => {});
+      broadcastPreset(sender?.tab?.id, 2);
     },
   },
   // iOS 四指長按（content-touch.js）→ 轉發 TRANSLATE_PRESET slot 1（次要預設，預設
@@ -1240,9 +1365,23 @@ const messageHandlers = {
   FOUR_FINGER_LONGPRESS: {
     async: false,
     handler: (_, sender) => {
+      broadcastPreset(sender?.tab?.id, 1);
+    },
+  },
+  // 載入時尺寸不足被擋下的 iframe 長大了（content-ns.js _sk_watchFrameUntilEligible）→ 對該 frame
+  // 補注入整組 content script。檔案清單讀 manifest，與正常注入同一份；CSS 在載入時就已套用
+  ENABLE_FRAME: {
+    async: true,
+    handler: async (_, sender) => {
       const tabId = sender?.tab?.id;
-      if (tabId == null) return;
-      browser.tabs.sendMessage(tabId, { type: 'TRANSLATE_PRESET', payload: { slot: 1 } }).catch(() => {});
+      if (tabId == null || !sender.frameId) return { ok: false };
+      const group = browser.runtime.getManifest().content_scripts
+        .find((g) => g.js?.includes('content-ns.js'));
+      await browser.scripting.executeScript({
+        target: { tabId, frameIds: [sender.frameId] },
+        files: group.js,
+      });
+      return { ok: true };
     },
   },
   // v1.4.11 跨 tab sticky 翻譯（v1.4.12 起 value = preset slot number）
@@ -1290,7 +1429,8 @@ const messageHandlers = {
   },
   GET_LOGS: {
     async: false,
-    handler: (payload) => getLogs(payload?.afterSeq || 0),
+    // sessionId：前端上次拿到的 service worker 識別碼；對不上（重啟過）時從頭給，見 lib/logger.js getLogs
+    handler: (payload) => getLogs(payload?.afterSeq || 0, payload?.sessionId),
   },
   CLEAR_LOGS: {
     async: false,
@@ -1411,7 +1551,8 @@ const messageHandlers = {
   QUERY_USAGE_PAGE: {
     async: true,
     // device：'all' 或裝置 id ＝跨裝置合併結果；沒帶＝只看本機（沒連結伺服器時都走這條）
-    handler: async (payload) => {
+    handler: async (payload, sender) => {
+      if (!isExtensionPageSender(sender)) throw new Error('QUERY_USAGE_PAGE: sender not allowed');
       if (!payload?.device) return usageDB.queryUsagePage(payload || {});
       const { records, devices, error } = await usageSync.queryDevices(payload);
       return { ...usageDB.pageFromRecords(records, payload), devices, syncError: error };
@@ -1419,7 +1560,8 @@ const messageHandlers = {
   },
   EXPORT_USAGE_CSV: {
     async: true,
-    handler: async (payload) => {
+    handler: async (payload, sender) => {
+      if (!isExtensionPageSender(sender)) throw new Error('EXPORT_USAGE_CSV: sender not allowed');
       if (!payload?.device) return { csv: await usageDB.exportCSV(payload || {}) };
       const { records, error } = await usageSync.queryDevices(payload);
       if (error) throw new usageSync.UsageSyncError(error.code, error.message); // 不要匯出一份默默少了其他裝置的檔案
@@ -1427,10 +1569,14 @@ const messageHandlers = {
     },
   },
   // ─── 跨裝置用量（lib/usage-sync.js）──────────────────────
-  // 三則會改設定 / 對外連線，只收擴充功能自己的頁面
+  // 這一組（含上面的 QUERY_USAGE_PAGE / EXPORT_USAGE_CSV、下面的 CLEAR_USAGE）只有設定頁會用，
+  // 內容是整份用量明細 / 伺服器連結狀態，或會改設定 / 對外連線 / 刪資料 → 只收擴充功能自己的頁面
   USAGE_SYNC_STATUS: {
     async: true,
-    handler: async () => ({ status: await usageSync.getSyncStatus() }),
+    handler: async (_payload, sender) => {
+      if (!isExtensionPageSender(sender)) throw new Error('USAGE_SYNC_STATUS: sender not allowed');
+      return { status: await usageSync.getSyncStatus() };
+    },
   },
   USAGE_SYNC_CONNECT: {
     async: true,
@@ -1480,7 +1626,8 @@ const messageHandlers = {
   },
   CLEAR_USAGE: {
     async: true,
-    handler: (payload) => {
+    handler: (payload, sender) => {
+      if (!isExtensionPageSender(sender)) throw new Error('CLEAR_USAGE: sender not allowed');
       return payload?.beforeTimestamp
         ? usageDB.clearBefore(payload.beforeTimestamp)
         : usageDB.clearAll();
@@ -1529,13 +1676,86 @@ function errorFields(err) {
     fields.errorCode = err.skCode;
     if (err.skParams) fields.errorParams = err.skParams;
   }
+  // 認證類失敗（金鑰填錯 / 沒權限，見 lib/bg-error.js isAuthFailure）：重送也一樣，UI 端據此停送
+  if (err?.skPersistent) fields.errorPersistent = true;
   return fields;
+}
+
+// ─── 子 frame 的框架偵測回應端：不在就補注入（code review 2026-12-24 S-1 殘留缺口）───
+// content-fw-detect-main.js 在 document_start 把回應端掛到頁面自己 JS 環境的 window 上。網頁程式
+// 對空白 iframe 呼叫 document.open() / document.write() 寫入內容時，瀏覽器會把那個 window 上所有
+// 事件監聽清掉——回應端跟著消失，而 document_idle 才注入的主 content script 還在。之後該 frame 內
+// SK.isFrameworkManaged() 沒人回應、一律當成「不是框架管理」，框架渲染的內容被整段取代。
+// 做法：子 frame 送來的訊息先過這道 gate。background 在該 frame 頁面自己的 JS 環境問一次
+// 「回應端在不在」（回應端對任何元素都會回話，沒回話 = 不在），不在就把同一支檔案補注入。
+// 每份文件只檢查一次；檢查完成前該 frame 的訊息先排著，所以譯文一定晚於補注入才回到該 frame。
+// 涵蓋不到：檢查過之後網頁才又呼叫 document.open()（回應端再次被清掉，該 frame 換文件才會重查）。
+// 頂層 frame 不檢查（頂層文件自己 document.open() 的話，主 content script 的監聽也一起沒了，是另一回事）。
+// 任何失敗（frame 已消失、該頁不允許注入、API 不支援）都照常放行，逾時也放行——不可讓翻譯卡在這裡
+const FW_DETECT_GATE_TIMEOUT_MS = 800;
+const FW_DETECT_GATE_MAX = 300;
+const _fwDetectChecked = new Map(); // 「分頁:frame:文件」→ Promise（檢查完成即 resolve）
+
+// 在頁面自己的 JS 環境執行（scripting.executeScript 的 func，必須自給自足）：問回應端在不在
+function _probeFwDetectResponder() {
+  const el = document.documentElement;
+  if (!el) return true; // 沒有可問的元素，不補
+  let answered = false;
+  const onAnswer = () => { answered = true; };
+  el.addEventListener('shinkansen-fw-detect-response', onAnswer, { once: true });
+  try {
+    el.dispatchEvent(new CustomEvent('shinkansen-fw-detect-request', { bubbles: true }));
+  } finally {
+    el.removeEventListener('shinkansen-fw-detect-response', onAnswer);
+  }
+  return answered;
+}
+
+async function ensureFwDetectResponder(tabId, frameId) {
+  const target = { tabId, frameIds: [frameId] };
+  const probe = await browser.scripting.executeScript({ target, world: 'MAIN', func: _probeFwDetectResponder });
+  if (probe?.[0]?.result !== false) return false;
+  await browser.scripting.executeScript({ target, world: 'MAIN', files: ['content-fw-detect-main.js'] });
+  debugLog('info', 'system', 'fw-detect responder re-injected', { tabId, frameId });
+  return true;
+}
+
+// 回傳 null = 這則訊息不用等；回傳 Promise = 等它完成再處理（永不 reject）
+function fwDetectGate(sender) {
+  const tabId = sender?.tab?.id;
+  const frameId = sender?.frameId;
+  if (tabId == null || !frameId || !browser.scripting?.executeScript) return null;
+  // 同一個 frame 換了文件（導航）要重查：有 documentId 用它，沒有的瀏覽器退而用網址
+  const key = `${tabId}:${frameId}:${sender.documentId || sender.url || ''}`;
+  const known = _fwDetectChecked.get(key);
+  if (known) return known.done ? null : known.promise;
+  const rec = { done: false, promise: null };
+  let timer = null;
+  rec.promise = Promise.race([
+    ensureFwDetectResponder(tabId, frameId).catch(() => false),
+    new Promise((resolve) => { timer = setTimeout(resolve, FW_DETECT_GATE_TIMEOUT_MS); }),
+  ]).then(() => { clearTimeout(timer); rec.done = true; });
+  if (_fwDetectChecked.size >= FW_DETECT_GATE_MAX) _fwDetectChecked.delete(_fwDetectChecked.keys().next().value);
+  _fwDetectChecked.set(key, rec);
+  return rec.promise;
 }
 
 browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const type = message?.type;
   const entry = messageHandlers[type];
   if (!entry) return; // 不認識的訊息類型，不處理
+
+  // 子 frame 的第一批訊息：等框架偵測回應端確認（必要時補注入）後再處理，見 fwDetectGate。
+  // 等待期間回 true 保留 sendResponse 通道，同步 handler 的回應也照樣送得回去
+  const gate = fwDetectGate(sender);
+  if (gate) {
+    gate.then(() => dispatchMessage(entry, type, message, sender, sendResponse));
+    return true;
+  }
+  return dispatchMessage(entry, type, message, sender, sendResponse);
+});
+
+function dispatchMessage(entry, type, message, sender, sendResponse) {
 
   // 批次 8 E9（code review 2026-08-03）:sync handler 一 throw 即 uncaught,content 端
   // 只收到「message port closed」而非結構化 error——與 async 分支的 errorFields 協定
@@ -1565,7 +1785,7 @@ browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     return false;
   }
-});
+}
 
 // iOS background keep-alive port（content-touch.js 開，SPEC-PRIVATE §26.14）。
 // iOS Safari 的 background event page 閒置後會被系統永久回收且叫不醒（thread
@@ -1605,7 +1825,7 @@ function _sweepAbortTombstones() {
 // v1.8.14: streaming 期間 SW keep-alive。
 // v1.8.20: 改用 chrome.alarms — setInterval 在 SW 真被收回時整個被銷毀，等於 keep-alive 本身死亡；
 // alarms 是持久排程，SW 收回後到觸發點仍會被喚醒繼續續命。
-// 設計：0.4 分鐘（24 秒）觸發一次，由 onAlarm 排程下一次，直到 inFlightStreams 清空才停。
+// 設計：0.5 分鐘（30 秒，alarms 的最短間隔）觸發一次，由 onAlarm 排程下一次，直到 inFlightStreams 清空才停。
 const _STREAM_KEEPALIVE_ALARM = 'shinkansen-stream-keepalive';
 const _STREAM_KEEPALIVE_PERIOD_MIN = 0.5; // Chrome alarms 最低 0.5 分鐘 = 30 秒
 function _startStreamKeepAlive() {
@@ -1786,9 +2006,6 @@ async function handleTranslateStream(payload, sender, streamId, tabId, opts = {}
   // v2.0.78：發 fetch 前查 abort tombstone——abort 落在「ack → 這裡」的窗口時在此
   // 攔截，不打 API（整批照打 = 已付費 usage 無人記帳）。推 STREAMING_ABORTED 讓
   // 尚未移除 listener 的 content 端也能收尾（已移除則訊息自然丟棄）
-  // v2.0.78：發 fetch 前查 abort tombstone——abort 落在「ack → 這裡」的窗口時在此
-  // 攔截，不打 API（整批照打 = 已付費 usage 無人記帳）。推 STREAMING_ABORTED 讓
-  // 尚未移除 listener 的 content 端也能收尾（已移除則訊息自然丟棄）
   _sweepAbortTombstones();
   if (abortedStreamTombstones.has(streamId)) {
     abortedStreamTombstones.delete(streamId);
@@ -1801,19 +2018,23 @@ async function handleTranslateStream(payload, sender, streamId, tabId, opts = {}
   inFlightStreams.set(streamId, ac);
   _startStreamKeepAlive();
 
+  const streamSlowStart = pickThinkingConfig(effectiveSettings.geminiConfig?.model)?.thinkingLevel !== 'minimal';
   let firstChunkSent = false;
   const onFirstChunk = () => {
     if (firstChunkSent) return;
     firstChunkSent = true;
     browser.tabs.sendMessage(tabId, {
       type: 'STREAMING_FIRST_CHUNK',
-      payload: { streamId },
+      // slowStart：這個模型會先思考再輸出（思考等級不是最低那一級），首段譯文本來就慢。
+      // content 端據此在「首段譯文到達前」沿用較長的看門狗上限（content-ns.js SK.streamWatchdogMs）
+      payload: { streamId, ...(streamSlowStart ? { slowStart: true } : {}) },
     }).catch(() => {});
   };
-  const onSegment = (idx, translation, _hadMismatch) => {
+  // fromCache：快取直接回推的段落，不代表 API 已開始回應（content 端看門狗據此不推進階段）
+  const onSegment = (idx, translation, _hadMismatch, fromCache = false) => {
     browser.tabs.sendMessage(tabId, {
       type: 'STREAMING_SEGMENT',
-      payload: { streamId, segmentIdx: idx, translation },
+      payload: { streamId, segmentIdx: idx, translation, ...(fromCache ? { fromCache: true } : {}) },
     }).catch(() => {});
   };
 
@@ -1832,7 +2053,7 @@ async function handleTranslateStream(payload, sender, streamId, tabId, opts = {}
   try {
     // 已快取段落即刻回推(content 走 idle gate 注入,跟 fast path 同一條路徑)
     onFirstChunk();
-    for (const seg of cachedSegments) onSegment(seg.idx, seg.translation, false);
+    for (const seg of cachedSegments) onSegment(seg.idx, seg.translation, false, true);
 
     const result = await translateBatchStream(
       missingTexts,
@@ -2278,8 +2499,16 @@ async function handleTranslateGoogle(payload, sender, cacheSuffix) {
       tl,
     });
 
-    // 3. 寫回快取
-    await cache.setBatch(missingTexts, fresh, effectiveCacheSuffix);
+    // 3. 寫回快取。失敗段（res.failedIdxs：回的是原文 placeholder，不是端點給的譯文）不寫——
+    // 寫了之後每次重翻都 cache hit，那幾段永遠顯示原文，要手動清快取才會好
+    const failedSet = new Set(res.failedIdxs || []);
+    if (failedSet.size > 0) {
+      debugLog('warn', 'cache', 'google batch: failed segments not cached', {
+        failed: failedSet.size, total: missingTexts.length,
+      });
+    }
+    const okIdxs = missingTexts.map((_, i) => i).filter((i) => !failedSet.has(i));
+    await cache.setBatch(okIdxs.map((i) => missingTexts[i]), okIdxs.map((i) => fresh[i]), effectiveCacheSuffix);
 
     // 4. 記錄用量（費用 $0，以字元計）
     // v1.5.7: 走 upsertGoogleUsage 合併同一篇 URL 一小時內的批次到單一紀錄，
@@ -2329,16 +2558,23 @@ function resolveGlossaryModel(settings, modelOverride) {
 }
 
 // ─── v0.70: 術語表擷取處理（v0.69 建立，v0.70 加強除錯與容錯） ──
-async function handleExtractGlossary(payload, sender) {
-  debugLog('info', 'glossary', 'glossary extraction start', { inputHash: payload.inputHash, chars: payload.compressedText?.length });
-  const settings = await getSettingsCached();
-  if (!settings.apiKey) {
-    throw codedError('apiKeyMissing', null, '尚未設定 Gemini API Key，請至設定頁填入。');
-  }
+// Gemini 與自訂 Provider 兩條入口共用同一份流程（runGlossaryExtraction）：查快取 → 呼叫模型 →
+// 寫快取 → 記用量。兩個入口只負責各自的前置檢查與「引擎差異」（eng 參數）：
+//   logPrefix          debug log 訊息前綴（'' / 'openai-compat '）
+//   callingLog         呼叫模型前要不要多記一筆（Gemini 有，自訂 Provider 沒有）
+//   returnedLog        模型回來那筆 log 的訊息
+//   glossaryOverrides  併進 settings.glossary 的額外欄位（Gemini 帶解析後的 model）
+//   extract            (compressedText, settings) => { glossary, usage, _diag }
+//   engine / model     寫進用量紀錄的引擎與模型名
+//   billing            (usage) => { billedInputTokens, billedCostUSD }（各引擎的計價與快取折扣）
+// 以後流程要改（快取規則、用量欄位、promptSuffix 上限）只改這一處，兩條路不會各改各的。
+async function runGlossaryExtraction(payload, sender, settings, eng) {
   const { compressedText, inputHash } = payload;
 
   // P1: glossary cache 也要依 target 區隔(同 source text 抽出的譯名 zh-TW vs zh-CN 必然不同)。
   // zh-TW 不加 suffix 維持向下相容,既有 zh-TW 使用者升級後 cache 仍 hit。
+  // 快取 key 只看 caller 給的 inputHash（壓縮後原文）+ target，兩個引擎共用同一池——
+  // 「同一份原文不同引擎抽出的術語應該等價」。
   const tl = settings.targetLanguage;
   const glossarySuffix = (tl && tl !== 'zh-TW') ? '_lang' + tl.replace(/[^a-z0-9]/gi, '') : '';
 
@@ -2347,13 +2583,13 @@ async function handleExtractGlossary(payload, sender) {
   //    新結果仍寫回快取
   const cached = payload.forceRefresh ? null : await cache.getGlossary(inputHash, glossarySuffix);
   if (cached) {
-    debugLog('info', 'glossary', 'glossary cache hit', { inputHash, terms: cached.length });
+    debugLog('info', 'glossary', `${eng.logPrefix}glossary cache hit`, { inputHash, terms: cached.length });
     return { glossary: cached, usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }, fromCache: true };
   }
 
-  // 2. 術語表是 best-effort 單次請求，extractGlossary 內部用 AbortController
-  //    自帶 20 秒 fetch timeout 自保。
-  debugLog('info', 'glossary', 'calling Gemini');
+  // 2. 術語表是 best-effort 單次請求，抽取函式內部用 AbortController 自帶 fetch timeout 自保，
+  //    失敗回空陣列 + _diag。
+  if (eng.callingLog) debugLog('info', 'glossary', eng.callingLog);
 
   // P1: glossary prompt 走 getEffective(zh-TW 走原 DEFAULT,其他走 UNIVERSAL 注入後)
   // v2.0.11：EPUB 書籍模式可帶 promptSuffix（角色暱稱 / 變體收錄規則，translate-doc 頁送）。
@@ -2362,20 +2598,19 @@ async function handleExtractGlossary(payload, sender) {
   const promptSuffix = (typeof payload.promptSuffix === 'string' && payload.promptSuffix.trim())
     ? '\n\n' + payload.promptSuffix.trim().slice(0, 2000)
     : '';
-  const effGlossaryModel = resolveGlossaryModel(settings, payload.modelOverride);
   const glossaryEffSettings = {
     ...settings,
     glossary: {
       ...settings.glossary,
       prompt: getEffectiveGlossaryPrompt(tl, settings.glossary?.prompt) + promptSuffix,
-      model: effGlossaryModel,
+      ...(eng.glossaryOverrides || {}),
     },
   };
 
-  // 3. 呼叫 Gemini 擷取術語表
-  const result = await extractGlossary(compressedText, glossaryEffSettings);
+  // 3. 呼叫模型擷取術語表
+  const result = await eng.extract(compressedText, glossaryEffSettings);
   const { glossary, usage, _diag } = result;
-  debugLog('info', 'glossary', 'Gemini returned glossary', { terms: glossary.length, usage, diag: _diag || null });
+  debugLog('info', 'glossary', eng.returnedLog, { terms: glossary.length, usage, diag: _diag || null });
 
   // 4. 寫入快取（只快取有內容的術語表；空結果不快取，讓下次重試有機會成功）
   if (glossary.length > 0) {
@@ -2386,16 +2621,13 @@ async function handleExtractGlossary(payload, sender) {
   //    billedCostUSD 同時回給 caller——EPUB 頁把抽取費用累進「本書累計費用」
   let glossaryBilledCostUSD = 0;
   if (usage.inputTokens > 0 || usage.outputTokens > 0) {
-    const glossaryModel = effGlossaryModel || 'unknown';
-    const glossaryPricing = withServiceTier(getPricingForModel(glossaryModel, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
-    // v1.9.2: cache 命中折扣從 glossaryPricing.cachedDiscount 讀（預設 Gemini 90% off）；公式 lib/billing.js
-    const { billedInputTokens, billedCostUSD } = computeBilling(usage, glossaryPricing, geminiCachedRate(glossaryPricing));
+    const { billedInputTokens, billedCostUSD } = eng.billing(usage);
     glossaryBilledCostUSD = billedCostUSD;
     await usageDB.logTranslation({
       url: sender?.tab?.url || '',
       title: sender?.tab?.title || '',
-      engine: 'gemini',
-      model: glossaryModel,
+      engine: eng.engine,
+      model: eng.model,
       inputTokens: usage.inputTokens || 0,
       outputTokens: usage.outputTokens || 0,
       cachedTokens: usage.cachedTokens || 0,
@@ -2409,7 +2641,7 @@ async function handleExtractGlossary(payload, sender) {
     });
   }
 
-  debugLog('info', 'glossary', 'glossary extraction complete', {
+  debugLog('info', 'glossary', `${eng.logPrefix}glossary extraction complete`, {
     terms: glossary.length,
     inputHash,
     tabUrl: sender?.tab?.url,
@@ -2418,10 +2650,33 @@ async function handleExtractGlossary(payload, sender) {
   return { glossary, usage: { ...usage, billedCostUSD: glossaryBilledCostUSD }, fromCache: false, _diag: _diag || null };
 }
 
-// 自訂 Provider 路徑術語表抽取。跟 handleExtractGlossary(Gemini）結構對齊：
-// 先查快取 → API call → 寫快取 → 累計用量。差別只在 API endpoint(走
-// lib/openai-compat.js extractGlossary)、不檢查 Gemini API Key(自訂 Provider
-// 可不填 key，例如本機 llama.cpp / Ollama)。
+// Gemini 路徑：需要 Gemini API Key；模型走 resolveGlossaryModel（術語表專用模型，空 = 與主翻譯相同）。
+async function handleExtractGlossary(payload, sender) {
+  debugLog('info', 'glossary', 'glossary extraction start', { inputHash: payload.inputHash, chars: payload.compressedText?.length });
+  const settings = await getSettingsCached();
+  if (!settings.apiKey) {
+    throw codedError('apiKeyMissing', null, '尚未設定 Gemini API Key，請至設定頁填入。');
+  }
+  const effGlossaryModel = resolveGlossaryModel(settings, payload.modelOverride);
+  const glossaryModel = effGlossaryModel || 'unknown';
+  return runGlossaryExtraction(payload, sender, settings, {
+    logPrefix: '',
+    callingLog: 'calling Gemini',
+    returnedLog: 'Gemini returned glossary',
+    glossaryOverrides: { model: effGlossaryModel },
+    extract: extractGlossary,
+    engine: 'gemini',
+    model: glossaryModel,
+    billing: (usage) => {
+      const glossaryPricing = withServiceTier(getPricingForModel(glossaryModel, settings) || settings.pricing, settings.geminiConfig?.serviceTier);
+      // v1.9.2: cache 命中折扣從 glossaryPricing.cachedDiscount 讀（預設 Gemini 90% off）；公式 lib/billing.js
+      return computeBilling(usage, glossaryPricing, geminiCachedRate(glossaryPricing));
+    },
+  });
+}
+
+// 自訂 Provider 路徑：走 lib/openai-compat.js extractGlossary，不檢查 Gemini API Key（自訂 Provider
+// 可不填 key，例如本機模型）；沒填 Base URL 時不丟錯，回空術語表 + _diag。
 async function handleExtractGlossaryCustomProvider(payload, sender) {
   debugLog('info', 'glossary', 'openai-compat glossary extraction start', {
     inputHash: payload.inputHash, chars: payload.compressedText?.length,
@@ -2431,71 +2686,17 @@ async function handleExtractGlossaryCustomProvider(payload, sender) {
   if (!cp.baseUrl) {
     return { glossary: [], usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }, _diag: '尚未設定自訂 Provider 的 Base URL。' };
   }
-  const { compressedText, inputHash } = payload;
-
-  // P1: glossary cache 依 target 區隔(同 handleExtractGlossary)
-  const tl = settings.targetLanguage;
-  const glossarySuffix = (tl && tl !== 'zh-TW') ? '_lang' + tl.replace(/[^a-z0-9]/gi, '') : '';
-
-  // 1. 先查術語表快取（共用 cache.getGlossary;_diag 內含 baseUrl/model/engine 影響的話
-  //    可在 inputHash 計算時考量，目前 hash 只看 compressedText 跟 Gemini 路徑共享
-  //    符合「同一份原文不同 engine 抽出的術語應該等價」假設)
-  const cached = payload.forceRefresh ? null : await cache.getGlossary(inputHash, glossarySuffix);
-  if (cached) {
-    debugLog('info', 'glossary', 'openai-compat glossary cache hit', { inputHash, terms: cached.length });
-    return { glossary: cached, usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 }, fromCache: true };
-  }
-
-  // P1: glossary prompt 走 getEffective(zh-TW 走原 DEFAULT,其他走 UNIVERSAL 注入後)
-  // v2.0.11: EPUB 書籍模式 promptSuffix(同 handleExtractGlossary,caller 摻 hash)
-  const promptSuffix = (typeof payload.promptSuffix === 'string' && payload.promptSuffix.trim())
-    ? '\n\n' + payload.promptSuffix.trim().slice(0, 2000)
-    : '';
-  const glossaryEffSettings = {
-    ...settings,
-    glossary: { ...settings.glossary, prompt: getEffectiveGlossaryPrompt(tl, settings.glossary?.prompt) + promptSuffix },
-  };
-
-  // 2. 呼叫自訂 Provider 抽術語表（extractGlossary 內部 best-effort，失敗回空陣列 + _diag)
-  const result = await extractGlossaryCustom(compressedText, glossaryEffSettings);
-  const { glossary, usage, _diag } = result;
-  debugLog('info', 'glossary', 'openai-compat returned glossary', { terms: glossary.length, usage, diag: _diag || null });
-
-  // 3. 寫入快取（只快取有內容的)
-  if (glossary.length > 0) {
-    await cache.setGlossary(inputHash, glossary, glossarySuffix);
-  }
-
-  // 4. 記錄用量到 IndexedDB（source='glossary' 區分，跟主翻譯紀錄分流）。
-  //    billedCostUSD 同時回給 caller（同 handleExtractGlossary）
-  let glossaryBilledCostUSD = 0;
-  if (usage.inputTokens > 0 || usage.outputTokens > 0) {
+  return runGlossaryExtraction(payload, sender, settings, {
+    logPrefix: 'openai-compat ',
+    callingLog: null,
+    returnedLog: 'openai-compat returned glossary',
+    glossaryOverrides: null,
+    extract: extractGlossaryCustom,
+    engine: 'openai-compat',
+    model: cp.model || '<server-default>',
     // v1.9.2: cache 命中折扣優先讀 cp.cachedDiscount，沒填 fallback baseUrl 自動推導；公式 lib/billing.js
-    const { billedInputTokens, billedCostUSD } = computeBilling(usage, customProviderPricing(cp), resolveCustomProviderCachedRate(cp));
-    glossaryBilledCostUSD = billedCostUSD;
-    await usageDB.logTranslation({
-      url: sender?.tab?.url || '',
-      title: sender?.tab?.title || '',
-      engine: 'openai-compat',
-      model: cp.model || '<server-default>',
-      inputTokens: usage.inputTokens || 0,
-      outputTokens: usage.outputTokens || 0,
-      cachedTokens: usage.cachedTokens || 0,
-      billedInputTokens,
-      billedCostUSD: glossaryBilledCostUSD,
-      segments: 0,
-      cacheHits: 0,
-      durationMs: 0,
-      timestamp: Date.now(),
-      source: 'glossary',
-    });
-  }
-
-  debugLog('info', 'glossary', 'openai-compat glossary extraction complete', {
-    terms: glossary.length, inputHash, tabUrl: sender?.tab?.url,
+    billing: (usage) => computeBilling(usage, customProviderPricing(cp), resolveCustomProviderCachedRate(cp)),
   });
-
-  return { glossary, usage: { ...usage, billedCostUSD: glossaryBilledCostUSD }, fromCache: false, _diag: _diag || null };
 }
 
 // v2.0.11: EPUB 譯後一致性掃描——譯名對照抽取。結構鏡像 handleExtractGlossary：
@@ -2600,12 +2801,12 @@ browser.commands.onCommand.addListener(async (command) => {
   // content script listening,sendMessage 會 reject:
   //   "Could not establish connection. Receiving end does not exist."
   // 這是預期情境（使用者可能不小心按到快速鍵），靜默吞掉即可，不讓它冒成
-  // uncaught promise rejection 污染 background.js 的錯誤面板。
-  browser.tabs.sendMessage(tab.id, { type: 'TRANSLATE_PRESET', payload: { slot } }).catch(() => {});
+  // uncaught promise rejection 污染 background.js 的錯誤面板（broadcastPreset 內已吞）。
+  broadcastPreset(tab.id, slot);
 });
 
 // 「送到 Instapaper」摘要固定走 Gemini Flash Lite(最便宜),與使用者主翻譯引擎無關
-//(CLAUDE.md §17:不可用 2.5 系列)。
+//（模型最低基準是 Gemini 3 Flash Lite）。
 const INSTAPAPER_SUMMARY_MODEL = 'gemini-3.1-flash-lite';
 
 // 產生 Instapaper 摘要(popup 與 Alt+I 兩條路徑共用,單一資料源)。
@@ -2711,116 +2912,69 @@ async function handleSendToInstapaperCommand() {
 }
 
 // ─── 安裝/更新事件 ─────────────────────────────────────────
-// W7：一次性清 tc_* 翻譯 cache(PDF inline marker 協定變動 → 舊 sha1 全部失效)。
-// flagKey 在 storage.local 設過後不再清，onInstalled + onStartup 兩處都呼叫只
-// 會跑一次。網頁 cache 一併清是 PDF 路徑 prompt 變動的代價，使用者下次翻譯重打
-// API，新譯文跟舊版本一致（只是費用)。Glossary 不在此清，因為術語表 prompt 沒變動。
+// 一次性快取清除 migration（表驅動）。每筆是「旗標 key + 清除範圍 + log 文字」；旗標在
+// storage.local 設過後不再清，三個觸發點（sw-init / onStartup / onInstalled）重複呼叫也只跑一次。
+// 清除範圍的定義在 lib/cache.js（MIGRATION_SCOPE_MATCHERS）。新增一筆只要在表尾加一列。
+// 所有旗標由 cache.runClearMigrationsOnce 一次讀完：全部跑過的冷啟動只花一次 storage 讀取。
+//
+// 各筆的由來：
+// - W7：PDF 行內標記協定變動，舊 sha1 全部失效。網頁快取共用 tc_ 前綴無法精準分，一併清是
+//   當時提示變動的代價；術語表提示沒變，不清。
+// - v1.9.8：Google 翻譯對中英混排頁面的混批會把英文段攪成亂碼寫進快取；新版分群擋住後續請求，
+//   但既有壞 entry 修法本身清不掉，SPA rescan 撈到仍會吐亂碼。只清 Google 翻譯。
+// - v2.0.65：整段英文內文被原文照抄（echo）沒被判出來，壞 entry 寫進快取後該段每次都 cache hit
+//   吐英文。新版已擋住新增，但快取值分不出「壞 echo」與「合法譯文」（都是字串），一次全清 tc_*。
+// - v2.0.75：預設提示補「通行譯名不確定保留原文」、文件提示追加千分位保留。cache key 不含提示
+//   文字，舊提示產的譯文會一直 cache hit，一次全清 tc_*（術語表提示該版沒變，不清）。
+// - v2.6.9：文件翻譯的行內標記說明加了兩條規則（方括號引用編號逐字保留、連結標記不可用書名號
+//   包住或取代）。只清文件翻譯（'_doc' / '_oc_doc'），網頁 / 字幕 / Google 翻譯 / 術語表不動。
+// - v2.7.0：v2.6.1–v2.6.12 累積了一批會改變譯文的修正（日文短句誤判成簡體、佔位符漏寫時的還原、
+//   巢狀版面重複送翻、字幕選錯基礎語言等）。清網頁與影片字幕；文件翻譯與術語表不動。
+// - v2.8.11：v2.8.10 之前，Google 翻譯一批裡有部分段落失敗時，那幾段會以原文當譯文寫進快取。
+//   v2.8.10 已不再寫入，但既有壞 entry 清不掉。只清 Google 翻譯（重翻不花使用者費用）。
 const W7_CACHE_MIGRATION_FLAG = '__shinkansen_w7_cache_migrated';
-async function runW7CacheMigration(triggerLabel) {
-  try {
-    const r = await cache.migrateClearTranslationCacheOnce(W7_CACHE_MIGRATION_FLAG);
-    if (r.ranMigration) {
-      debugLog('info', 'cache', `W7 migration cleared tc_* (${triggerLabel})`, { cleared: r.cleared });
-    }
-  } catch (err) {
-    debugLog('warn', 'cache', 'W7 migration failed', { error: err && err.message, trigger: triggerLabel });
-  }
-}
-browser.runtime.onStartup?.addListener(() => { runW7CacheMigration('onStartup'); });
-runW7CacheMigration('sw-init'); // SW 冷啟動也跑一次（防 onStartup 沒觸發的 case，如更新 install)
-
-// v1.9.8 一次性 migration:Google MT 混批 garbage cache 清除。
-// Bug:v1.9.8 之前 Google MT 對中英混排頁面的混批會把英文段攪成 garbage 寫進 cache;
-// 新版分群避免後續 fetch 被攪,但既有 cache entry 不修法本身解不掉,SPA rescan 撈 hit
-// 仍會吐 garbage。掃掉 tc_*_gt[_drive|_yt|...] entry,Gemini / openai-compat cache 不動。
 const V198_GOOGLE_MT_CACHE_FLAG = '__shinkansen_v198_google_mt_cache_cleared';
-async function runV198GoogleMtCacheClear(triggerLabel) {
-  try {
-    const r = await cache.migrateClearGoogleMtCacheOnce(V198_GOOGLE_MT_CACHE_FLAG);
-    if (r.ranMigration) {
-      debugLog('info', 'cache', `v1.9.8 Google MT cache cleared (${triggerLabel})`, { cleared: r.cleared });
-    }
-  } catch (err) {
-    debugLog('warn', 'cache', 'v1.9.8 Google MT cache clear failed', { error: err && err.message, trigger: triggerLabel });
-  }
-}
-browser.runtime.onStartup?.addListener(() => { runV198GoogleMtCacheClear('onStartup'); });
-runV198GoogleMtCacheClear('sw-init');
-
-// v2.0.65 一次性 migration：英文段落 echo 壞快取清除。
-// Bug:isSuspectEchoTranslation 對 CJK target 只認假名/諺文字系特徵，整段英文
-// 內文被 echo（原文照抄）不觸發 → 壞 entry 寫進 tc_ 快取後，該段每次翻譯都
-// cache hit 直接吐英文，「永遠沒翻」。v2.0.65 已補「拉丁字母長內文 echo」判定
-// 擋住新增，但既有壞 entry 修法本身解不掉；快取 value 無法分辨「壞 echo」vs
-// 「合法譯文」（都是字串，無 metadata），一次性全清 tc_*（glossary 不動）。
 const V2065_ECHO_CACHE_FLAG = '__shinkansen_v2065_echo_cache_cleared';
-async function runV2065EchoCacheClear(triggerLabel) {
-  try {
-    const r = await cache.migrateClearTranslationCacheOnce(V2065_ECHO_CACHE_FLAG);
-    if (r.ranMigration) {
-      debugLog('info', 'cache', `v2.0.65 echo cache cleared (${triggerLabel})`, { cleared: r.cleared });
-    }
-  } catch (err) {
-    debugLog('warn', 'cache', 'v2.0.65 echo cache clear failed', { error: err && err.message, trigger: triggerLabel });
-  }
-}
-browser.runtime.onStartup?.addListener(() => { runV2065EchoCacheClear('onStartup'); });
-runV2065EchoCacheClear('sw-init');
-
-// v2.0.75 一次性 migration:prompt 規則變動後的舊譯文快取清除。
-// 本版 DEFAULT_SYSTEM_PROMPT 補「通行譯名不確定保留原文」guard、DOC prompt 追加
-// <document_number_fidelity>(千分位保留)——舊 prompt 產的譯文(千分位被移除、
-// 公司名幻覺譯名)已寫進 tc_ 快取,cache key 不含 prompt 文字,新版 cache hit
-// 仍會吐舊規則譯文。一次性全清 tc_*(glossary 不動,術語表 prompt 本版沒變)。
 const V2075_PROMPT_CACHE_FLAG = '__shinkansen_v2075_prompt_cache_cleared';
-async function runV2075PromptCacheClear(triggerLabel) {
-  try {
-    const r = await cache.migrateClearTranslationCacheOnce(V2075_PROMPT_CACHE_FLAG);
-    if (r.ranMigration) {
-      debugLog('info', 'cache', `v2.0.75 prompt cache cleared (${triggerLabel})`, { cleared: r.cleared });
-    }
-  } catch (err) {
-    debugLog('warn', 'cache', 'v2.0.75 prompt cache clear failed', { error: err && err.message, trigger: triggerLabel });
-  }
-}
-browser.runtime.onStartup?.addListener(() => { runV2075PromptCacheClear('onStartup'); });
-runV2075PromptCacheClear('sw-init');
-
-// v2.6.9 一次性 migration：文件翻譯的提示變動後，清掉舊提示產的文件翻譯快取。
-// 這一版文件翻譯的行內標記說明加了兩條規則（方括號引用編號逐字保留、連結標記不可用書名號
-// 包住或取代），cache key 不含提示文字，不清的話已翻過的文件升級後仍吐舊譯文。
-// 只清文件翻譯（'_doc' / '_oc_doc'），網頁 / 字幕 / Google MT / 術語表不動。
 const V269_DOC_CACHE_FLAG = '__shinkansen_v269_doc_cache_cleared';
-async function runV269DocCacheClear(triggerLabel) {
-  try {
-    const r = await cache.migrateClearDocTranslationCacheOnce(V269_DOC_CACHE_FLAG);
-    if (r.ranMigration) {
-      debugLog('info', 'cache', `v2.6.9 doc translation cache cleared (${triggerLabel})`, { cleared: r.cleared });
-    }
-  } catch (err) {
-    debugLog('warn', 'cache', 'v2.6.9 doc translation cache clear failed', { error: err && err.message, trigger: triggerLabel });
-  }
-}
-browser.runtime.onStartup?.addListener(() => { runV269DocCacheClear('onStartup'); });
-runV269DocCacheClear('sw-init');
-
-// v2.7.0 一次性 migration：清掉網頁翻譯與影片字幕的翻譯快取。
-// v2.6.1–v2.6.12 累積了一批會改變譯文的修正（日文短句誤判成簡體、佔位符漏寫時的還原、
-// 巢狀版面重複送翻、字幕選錯基礎語言等），cache key 不含這些修正，不清的話升級後
-// 已翻過的網頁與影片仍吐舊譯文。文件翻譯（'_doc' / '_oc_doc'）與術語表不動。
 const V270_PAGE_SUBTITLE_CACHE_FLAG = '__shinkansen_v270_page_subtitle_cache_cleared';
-async function runV270PageSubtitleCacheClear(triggerLabel) {
-  try {
-    const r = await cache.migrateClearPageAndSubtitleCacheOnce(V270_PAGE_SUBTITLE_CACHE_FLAG);
-    if (r.ranMigration) {
-      debugLog('info', 'cache', `v2.7.0 page / subtitle cache cleared (${triggerLabel})`, { cleared: r.cleared });
+const V2811_GOOGLE_MT_CACHE_FLAG = '__shinkansen_v2811_google_mt_cache_cleared';
+const CACHE_CLEAR_MIGRATIONS = [
+  { flagKey: W7_CACHE_MIGRATION_FLAG, scope: 'translation', done: 'W7 migration cleared tc_*', failed: 'W7 migration failed' },
+  { flagKey: V198_GOOGLE_MT_CACHE_FLAG, scope: 'googleMt', done: 'v1.9.8 Google MT cache cleared', failed: 'v1.9.8 Google MT cache clear failed' },
+  { flagKey: V2065_ECHO_CACHE_FLAG, scope: 'translation', done: 'v2.0.65 echo cache cleared', failed: 'v2.0.65 echo cache clear failed' },
+  { flagKey: V2075_PROMPT_CACHE_FLAG, scope: 'translation', done: 'v2.0.75 prompt cache cleared', failed: 'v2.0.75 prompt cache clear failed' },
+  { flagKey: V269_DOC_CACHE_FLAG, scope: 'doc', done: 'v2.6.9 doc translation cache cleared', failed: 'v2.6.9 doc translation cache clear failed' },
+  { flagKey: V270_PAGE_SUBTITLE_CACHE_FLAG, scope: 'pageSubtitle', done: 'v2.7.0 page / subtitle cache cleared', failed: 'v2.7.0 page / subtitle cache clear failed' },
+  { flagKey: V2811_GOOGLE_MT_CACHE_FLAG, scope: 'googleMt', done: 'v2.8.11 Google MT cache cleared', failed: 'v2.8.11 Google MT cache clear failed' },
+];
+
+// 三個觸發點在同一次啟動可能幾乎同時進來（瀏覽器啟動 = sw-init + onStartup；安裝 / 更新 =
+// sw-init + onInstalled）。進行中的那一輪直接共用，不各自重讀旗標、重列 key。
+let _cacheClearMigrationsInFlight = null;
+function runCacheClearMigrations(triggerLabel) {
+  if (_cacheClearMigrationsInFlight) return _cacheClearMigrationsInFlight;
+  _cacheClearMigrationsInFlight = (async () => {
+    let results;
+    try {
+      results = await cache.runClearMigrationsOnce(CACHE_CLEAR_MIGRATIONS);
+    } catch (err) {
+      // 連旗標都讀不到：每筆都算失敗（旗標沒設，下次啟動再試）
+      results = CACHE_CLEAR_MIGRATIONS.map((m) => ({ flagKey: m.flagKey, cleared: 0, ranMigration: false, error: err }));
     }
-  } catch (err) {
-    debugLog('warn', 'cache', 'v2.7.0 page / subtitle cache clear failed', { error: err && err.message, trigger: triggerLabel });
-  }
+    results.forEach((r, i) => {
+      const m = CACHE_CLEAR_MIGRATIONS[i];
+      if (r.error) {
+        debugLog('warn', 'cache', m.failed, { error: r.error && r.error.message, trigger: triggerLabel });
+      } else if (r.ranMigration) {
+        debugLog('info', 'cache', `${m.done} (${triggerLabel})`, { cleared: r.cleared });
+      }
+    });
+  })().finally(() => { _cacheClearMigrationsInFlight = null; });
+  return _cacheClearMigrationsInFlight;
 }
-browser.runtime.onStartup?.addListener(() => { runV270PageSubtitleCacheClear('onStartup'); });
-runV270PageSubtitleCacheClear('sw-init');
+browser.runtime.onStartup?.addListener(() => { runCacheClearMigrations('onStartup'); });
+runCacheClearMigrations('sw-init'); // SW 冷啟動也跑一次（防 onStartup 沒觸發的情況，如更新安裝）
 
 // 累計用量 path 合一（IndexedDB 為單一資料源）後，storage.local['usageStats'] 殘餘清掉
 browser.storage.local.remove('usageStats').catch(() => {});
@@ -2833,12 +2987,7 @@ browser.runtime.onInstalled.addListener(async ({ reason, previousVersion }) => {
   // 安裝/更新時也檢查一次版本（雙重保險，SW 啟動時已經跑過一次）
   const currentVersion = browser.runtime.getManifest().version;
   await cache.checkVersionAndClear(currentVersion);
-  await runW7CacheMigration('onInstalled');
-  await runV198GoogleMtCacheClear('onInstalled');
-  await runV2065EchoCacheClear('onInstalled');
-  await runV2075PromptCacheClear('onInstalled');
-  await runV269DocCacheClear('onInstalled');
-  await runV270PageSubtitleCacheClear('onInstalled');
+  await runCacheClearMigrations('onInstalled');
 
   // v1.6.5: CWS 自動更新到 major / minor 新版時，寫 welcomeNotice 讓使用者下次
   // 開 popup 或翻譯成功 toast 時看到「🎉 已升級至 vX.Y」+ 重大更新清單。

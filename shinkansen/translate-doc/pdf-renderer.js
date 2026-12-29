@@ -46,6 +46,9 @@
 
 import * as pdfjsLib from '../lib/vendor/pdfjs/pdf.min.mjs';
 import { TRANSLATABLE_TYPES } from './block-types.js';
+import { docExtRegex } from './doc-kinds.js';
+
+const PDF_EXT_RE = docExtRegex(['pdf']);
 import { pageMayHaveColoredBackground } from './pdf-oplist.js';
 import { loadRemoteFontForLanguage, remoteFontKeyFor } from '../lib/font-loader.js';
 import { getSettings } from '../lib/storage.js';
@@ -203,6 +206,7 @@ export async function buildBilingualPdf(originalArrayBuffer, layoutDoc, options 
     if (pdfMetaByPage.length >= pageCount) layoutDoc._overlayMeta = pdfMetaByPage;
   }
 
+  const pageLinks = [];
   for (let i = 0; i < pageCount; i++) {
     onProgress({ stage: 'page', current: i + 1, total: pageCount });
     const layoutPage = layoutDoc.pages[i];
@@ -250,12 +254,16 @@ export async function buildBilingualPdf(originalArrayBuffer, layoutDoc, options 
       coveredBoxes = coveredBoxes.map((r) => transformRect(overlayMatrix, r));
     }
     const fallbackLinks = selectFallbackLinks(meta.links, translatedLinkRects, coveredBoxes);
-    addLinkAnnotations(newDoc, newPage, [...translatedLinkRects, ...fallbackLinks]);
+    pageLinks.push({ page: newPage, links: [...translatedLinkRects, ...fallbackLinks, ...(meta.internalLinks || [])] });
   }
+  // 連結標註在所有頁建完後才加：文件內部連結（目錄跳頁 / 註腳）的目的地是「另一頁的
+  // 物件參照」，可能指向後面還沒建的頁
+  const newPageRefs = newDoc.getPages().map((p) => p.ref);
+  for (const { page, links } of pageLinks) addLinkAnnotations(newDoc, page, links, newPageRefs);
 
   onProgress({ stage: 'saving' });
   const pdfBytes = await newDoc.save();
-  const baseName = (layoutDoc.meta.filename || 'document').replace(/\.pdf$/i, '');
+  const baseName = (layoutDoc.meta.filename || 'document').replace(PDF_EXT_RE, '');
   const filename = `${baseName}-shinkansen.pdf`;
   // fontFallback：需要遠端字型（zh-CN / ja / ko）但抓不到、退回內建 TC——呼叫端提示使用者
   return { bytes: pdfBytes, filename, byteLength: pdfBytes.byteLength, fontSource: fontSel.source, fontFallback: fontSel.fallback };
@@ -319,7 +327,7 @@ export function resolveOverlayMeta(extracted, layoutPage) {
 export async function downloadBilingualPdf(originalArrayBuffer, layoutDoc, options = {}) {
   let result;
   if (options.prebuiltBytes) {
-    const baseName = (layoutDoc.meta.filename || 'document').replace(/\.pdf$/i, '');
+    const baseName = (layoutDoc.meta.filename || 'document').replace(PDF_EXT_RE, '');
     result = {
       bytes: options.prebuiltBytes,
       filename: `${baseName}-shinkansen.pdf`,
@@ -756,48 +764,43 @@ function fitSegmentsToBox(segments, fontRegular, fontBold, originalFontSize, cur
     if (r) return r;
   }
 
-  // Phase A: 原 box,scale 0.95 → 0.7(scale 1.0 已在 Phase 0 試過)
-  for (const scale of PHASE_A_SCALES) {
-    if (scale === 1.0) continue;
-    const r = tryFit(box, scale);
+  // 同一個 box 依序試一組縮放倍率，第一個塞得下的就用（Phase A～D 共用，各 phase 只差
+  // 「哪個 box、哪組倍率、哪個行距」）
+  const fitScales = (b, scales, skip = lineSkipRatio) => {
+    for (const scale of scales) {
+      const r = tryFit(b, scale, skip);
+      if (r) return r;
+    }
+    return null;
+  };
+  // scale 1.0 已在 Phase 0 試過所有 box variant，Phase A / B / C 只試 0.95 → 0.7
+  const shrinkScales = PHASE_A_SCALES.filter((scale) => scale !== 1.0);
+
+  // Phase A：原 box 縮字
+  // Phase B：往下擴 box 再縮字
+  // Phase C：再往右擴 box 再縮字（疊在 Phase B 擴過的 box 上；順序「下優先於右」見上方 variants 註解）
+  // 擴過的 box 塞不下也保留，後面的 phase 以擴過的 box 繼續
+  const growSteps = [
+    null,
+    canExpandDown ? (b) => ({ ...b, y1: expandedBottom }) : false,
+    canExpandRight ? (b) => ({ ...b, x1: expandedRight }) : false,
+  ];
+  for (const grow of growSteps) {
+    if (grow === false) continue;
+    if (grow) box = grow(box);
+    const r = fitScales(box, shrinkScales);
     if (r) return r;
-  }
-
-  // Phase B: 擴 box 往下,scale 0.95 → 0.7
-  if (canExpandDown) {
-    const expanded = { ...box, y1: expandedBottom };
-    for (const scale of PHASE_A_SCALES) {
-      if (scale === 1.0) continue;
-      const r = tryFit(expanded, scale);
-      if (r) return r;
-    }
-    box = expanded;
-  }
-
-  // Phase C: 擴 box 往右,scale 0.95 → 0.7
-  if (canExpandRight) {
-    const expanded = { ...box, x1: expandedRight };
-    for (const scale of PHASE_A_SCALES) {
-      if (scale === 1.0) continue;
-      const r = tryFit(expanded, scale);
-      if (r) return r;
-    }
-    box = expanded;
   }
 
   // Phase C2: 收行距（1.3 → 1.15），每個行距各試 scale 1.0 → 0.7（先保字級再縮）
   for (const skip of tightSkips) {
-    for (const scale of PHASE_A_SCALES) {
-      const r = tryFit(box, scale, skip);
-      if (r) return r;
-    }
+    const r = fitScales(box, PHASE_A_SCALES, skip);
+    if (r) return r;
   }
 
   // Phase D: 繼續縮(極端 case)，用最緊行距
-  for (const scale of PHASE_D_SCALES) {
-    const r = tryFit(box, scale, tightestSkip);
-    if (r) return r;
-  }
+  const rD = fitScales(box, PHASE_D_SCALES, tightestSkip);
+  if (rD) return rD;
 
   // fallback：用 MIN_SCALE + 最緊行距算一次，仍塞不下時標 overflow——drawText loop 會在最後
   // 一行可見行結尾畫「…」，其餘行以隱形文字模式（Tr 3）畫在框內：畫面誠實標示截斷、不疊字，
@@ -912,14 +915,15 @@ function expandBoxToCoverItems(finalBox, block, items) {
 
 // ----- 從原 PDF 抽 link + 字型 metadata -----
 
-// 用 PDF.js 一輪解全頁,每頁回傳:
-//   - links: { rect, url }  (rect PDF y-up 直接給 pdf-lib 用;新 page 同 size + 1:1 嵌)
-//   - items: [{ str, bbox, isBold }]  (bbox canvas 座標,同 layout-analyzer 用的座標系)
-// items 供 expandBoxToCoverItems 用(W7 起 bold 改走 styleSegments,不再用 items 反推
-// block-level bold)。判 bold 走兩條:
-//   1. font.bold === true (PDF 字型物件直接帶)
-//   2. font.name regex /Bold|Black|Heavy|Demi|Semi/  (subset 過的字型常無 .bold flag,
-//      但 name 通常仍含 weight 字串,例:'BCDFEE+Arial-Black')
+// 用 PDF.js 一輪解全頁(extractPdfMetaForOverlay → 每頁 extractPageMetaForOverlay,在下方
+// 取樣段之後),每頁回傳:
+//   - links: [{ rect, url }]            外部網址連結(rect PDF y-up 直接給 pdf-lib 用;新 page 同 size + 1:1 嵌)
+//   - internalLinks: [{ rect, dest }]   文件內部連結(目錄跳頁、註腳)
+//   - items: [{ str, bbox }]            原文 text item(bbox canvas 座標,同 layout-analyzer 的座標系),
+//                                       供 expandBoxToCoverItems 擴遮罩範圍
+//   - blockColors / colorsFinal         底色 / 字色取樣結果(見下)
+//   - rotation / viewportTransform      /Rotate 頁把 overlay 轉回使用者座標系用
+// 粗體不在這裡判:走 block.styleSegments → translationSegments(items 不帶字重)
 // ---- 底色 / 字色影像取樣（彩色底白遮罩修法，2026-09-05）----
 // 不從 PDF 繪圖指令抓顏色：文字色要追 operator list 的 fill 狀態再對回 text item，底色更是圖形 /
 // 影像沒有欄位可查。改把原頁以 PDF.js render 到離屏 canvas，對每個要翻的 block：
@@ -1070,7 +1074,7 @@ async function extractPdfMetaForOverlay(arrayBuffer, pageCount, layoutDoc = null
       let page = null;
       try {
         page = await pdfDoc.getPage(i + 1);
-        out.push(await extractPageMetaForOverlay(page, i, layoutDoc));
+        out.push(await extractPageMetaForOverlay(page, i, layoutDoc, pdfDoc));
       } catch (err) {
         console.warn(`[Shinkansen] 第 ${i + 1} 頁 overlay metadata 抽取失敗，該頁不含 link / 底色：`, err && err.message);
         out.push(null);
@@ -1091,15 +1095,49 @@ async function extractPdfMetaForOverlay(arrayBuffer, pageCount, layoutDoc = null
   }
 }
 
-async function extractPageMetaForOverlay(page, i, layoutDoc) {
+/**
+ * 文件內部連結的目的地（PDF.js annotation.dest：具名目的地字串，或明確目的地陣列
+ * [頁物件參照, { name: 'XYZ' }, …參數]）→ { pageIndex, fit, args }。
+ * 頁物件參照是原 PDF 的物件編號，譯文 PDF 是重新建的頁，只能帶「第幾頁」過去再換成新頁的參照。
+ * 解析不出來（目的地不存在 / 指到別份文件）回 null。export 供 unit spec 直接驗
+ */
+export async function resolveInternalDest(pdfDoc, dest) {
+  try {
+    const explicit = typeof dest === 'string' ? await pdfDoc.getDestination(dest) : dest;
+    if (!Array.isArray(explicit) || explicit.length === 0) return null;
+    const target = explicit[0];
+    let pageIndex;
+    if (Number.isInteger(target)) pageIndex = target;
+    else if (target && typeof target === 'object') pageIndex = await pdfDoc.getPageIndex(target);
+    else return null;
+    if (!Number.isInteger(pageIndex) || pageIndex < 0) return null;
+    const fit = explicit[1] && typeof explicit[1].name === 'string' ? explicit[1].name : 'Fit';
+    const args = explicit.slice(2).map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : null));
+    return { pageIndex, fit, args };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function extractPageMetaForOverlay(page, i, layoutDoc, pdfDoc = null) {
   const viewport = page.getViewport({ scale: 1 });
 
-  // links
+  // links：外部網址（url）與文件內部連結（dest：目錄跳頁、註腳、交互參照）分開收。
+  // 內部連結沒有網址、不經過譯文的連結標記對位，一律照原矩形保留
   const annotations = await page.getAnnotations();
-  const links = annotations
-    .filter((a) => a.subtype === 'Link')
+  const linkAnnots = annotations.filter((a) => a.subtype === 'Link');
+  const links = linkAnnots
     .map((a) => ({ rect: a.rect, url: a.url || a.unsafeUrl || null }))
     .filter((l) => !!l.url);
+  const internalLinks = [];
+  if (pdfDoc) {
+    for (const a of linkAnnots) {
+      if (a.url || a.unsafeUrl || a.dest == null) continue;
+      if (!Array.isArray(a.rect) || a.rect.length !== 4) continue;
+      const dest = await resolveInternalDest(pdfDoc, a.dest);
+      if (dest) internalLinks.push({ rect: a.rect, dest });
+    }
+  }
 
   // items（mask 範圍擴展用的原文 item bbox）。原本另抓每個 font 的 bold flag——
   // W7 起 bold 走 styleSegments，items.isBold 沒有任何消費者，每頁多付
@@ -1147,18 +1185,29 @@ async function extractPageMetaForOverlay(page, i, layoutDoc) {
     console.warn('[Shinkansen] 底色取樣失敗，該頁維持白底黑字：', err && err.message);
     colorsFinal = true;
   }
-  return { links, items, blockColors, colorsFinal, rotation: ((page.rotate % 360) + 360) % 360, viewportTransform: viewport.transform.slice() };
+  return { links, internalLinks, items, blockColors, colorsFinal, rotation: ((page.rotate % 360) + 360) % 360, viewportTransform: viewport.transform.slice() };
 }
 
 // 對單一新 page 加回 Link annotations。每條 Link 構造一個 PDFDict 註冊成
 // indirect object 後 push 進 page 的 /Annots。新 page 跟原 page 同 size 而且
 // embedPages 是 1:1 嵌入,原 rect (PDF y-up) 直接套用
-function addLinkAnnotations(newDoc, newPage, links) {
+// 內部連結（link.dest）：/Dest [新頁參照 /XYZ left top zoom]。目的地座標是目的頁自己的
+// 座標系，新頁與原頁同 MediaBox，數值原樣沿用；目的頁不在譯文 PDF 內（解析頁數上限）就不加
+export function addLinkAnnotations(newDoc, newPage, links, newPageRefs = []) {
   if (!links || links.length === 0) return;
   const { PDFName, PDFString } = window.PDFLib;
   const ctx = newDoc.context;
   for (const link of links) {
-    if (!link.url || !Array.isArray(link.rect) || link.rect.length !== 4) continue;
+    if (!Array.isArray(link.rect) || link.rect.length !== 4) continue;
+    if (!link.url && link.dest) {
+      const targetRef = newPageRefs[link.dest.pageIndex];
+      if (!targetRef) continue;
+      const destDict = ctx.obj({ Type: 'Annot', Subtype: 'Link', Rect: link.rect, Border: [0, 0, 0] });
+      destDict.set(PDFName.of('Dest'), ctx.obj([targetRef, PDFName.of(link.dest.fit || 'Fit'), ...(link.dest.args || [])]));
+      newPage.node.addAnnot(ctx.register(destDict));
+      continue;
+    }
+    if (!link.url) continue;
     // ctx.obj 對 string value 一律當 PDFName(看 cantoo 9387:obj 行為),
     // 但 URI 必須是 PDFString(literal 形式),所以手動 set
     const annotDict = ctx.obj({

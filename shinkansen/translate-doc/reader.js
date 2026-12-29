@@ -19,7 +19,7 @@
 // 直接讓 reader 走 pdf-renderer 同一條 path
 
 import { renderPageToCanvas } from './pdf-engine.js';
-import { translateSingleBlock } from './translate.js';
+import { translateDocument } from './translate.js';
 import { buildBilingualPdf } from './pdf-renderer.js';
 import { TRANSLATABLE_TYPES } from './block-types.js';
 import * as pdfjsLib from '../lib/vendor/pdfjs/pdf.min.mjs';
@@ -29,6 +29,35 @@ const READER_RENDER_SCALE = 1.5;
 // 原本的下限 0.5 會擋住，且使用者再按「−」會被夾回 0.5 反而變大
 const READER_ZOOM_MIN = 0.25;
 const READER_ZOOM_MAX = 2.0;
+
+// ---- canvas 解析度隨縮放調整 ----
+// 每張 canvas 原本固定以 READER_RENDER_SCALE（× 裝置像素比）rasterize，不管畫面上實際顯示多大。
+// iPad 直立時自動縮到約 43%，等於每張 canvas 的像素是顯示所需的 5 倍多；A4 40 頁捲到中段
+// 常駐 24 張共約 413 MB，接近 iOS 對單一分頁的記憶體上限。
+// 改成依目前縮放決定解析度，並保留 READER_RENDER_HEADROOM 倍的餘裕：使用者用雙指把畫面
+// 放大到 1.5 倍以內仍然清楚（頁面沒有禁用雙指縮放）。縮放 ≥ 約 67% 時與原本完全相同。
+// 43% 縮放時每張 canvas 的像素約為原本的 42%（上述情境約 172 MB）。
+const READER_RENDER_HEADROOM = 1.5;
+// 已畫好的頁面在縮放變動後要不要重畫：需要的解析度比現有的高（放大後會糊）一定重畫；
+// 低於現有的 READER_RERENDER_SHRINK_RATIO 倍才重畫來釋放記憶體，小幅縮小不值得重畫一輪
+const READER_RERENDER_SHRINK_RATIO = 0.8;
+
+/**
+ * 目前縮放下 canvas 該用的解析度係數（1 = READER_RENDER_SCALE 全解析度）。
+ * @param {number} zoom 閱讀器縮放（1 = 100%）
+ */
+export function renderFactorForZoom(zoom) {
+  const z = Number(zoom);
+  if (!Number.isFinite(z) || z <= 0) return 1;
+  return Math.min(1, z * READER_RENDER_HEADROOM);
+}
+
+/** 已用 renderedFactor 畫好的頁面，在需要 neededFactor 時要不要重畫。 */
+export function needsRerenderForFactor(renderedFactor, neededFactor) {
+  if (!(renderedFactor > 0)) return false;
+  if (neededFactor > renderedFactor + 1e-6) return true;
+  return neededFactor < renderedFactor * READER_RERENDER_SHRINK_RATIO;
+}
 
 /**
  * 開檔自動縮放：直立視窗（高 > 寬）且 100% 時頁面放不下欄寬，回傳剛好塞滿欄寬的縮放比例；
@@ -98,7 +127,7 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
   const CANCELLED = Symbol('cancelled');
   const cancelled = new Promise((resolve) => { _cancelCurrentRender = () => resolve(CANCELLED); });
   const orCancel = (p) => Promise.race([p, cancelled]);
-  const { modelOverride, engine, glossary, extraPrompt = null, onFailedCountChange = () => {}, onFontFallback = null } = opts;
+  const { modelOverride, engine, glossary, extraPrompt = null, batchSize = null, onFailedCountChange = () => {}, onFontFallback = null } = opts;
   let currentZoom = opts.initialZoom || 1.0;
   // autoFit：使用者還沒手動調過縮放（index.js 判斷）→ 第一頁尺寸就位時套 computeAutoFitZoom
   const { autoFit = false, fitLandscape = false, onZoomChange = null } = opts;
@@ -118,6 +147,7 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
   let translatedBytes = null;
   let translatedFilename = null;
   let translatedPdfDoc = null;
+  let retryAbort = null; // 進行中的「重試失敗段落」；destroy 時中止
   // destroy 後的 async 收尾守門：retryAllFailed 逐 block 打付費 API 可跑數十秒，
   // 使用者中途「重新上傳」換檔 → destroy() 只 null 掉變數擋不住 loop 續跑
   // (照燒 API + regenerate 在已死 handle 上重建 PDF.js doc 永久洩漏)
@@ -174,9 +204,23 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
     const pdf = meta.side === 'left' ? originalPdfDoc : translatedPdfDoc;
     const canvas = pageEl.querySelector('canvas');
     if (!pdf || !canvas) return;
+    const factor = renderFactorForZoom(currentZoom);
+    const scale = READER_RENDER_SCALE * factor;
     try {
-      await renderPageToCanvas(pdf, meta.idx, canvas, READER_RENDER_SCALE);
+      if (canvas.width > 0) {
+        // 這張 canvas 上已有內容（縮放後換解析度、或譯文 PDF 換新後重畫）：先畫到暫存 canvas，
+        // 畫完再一次換上。直接在原 canvas 上重畫的話，重設尺寸到畫完之間整頁是空白的
+        const tmp = document.createElement('canvas');
+        await renderPageToCanvas(pdf, meta.idx, tmp, scale);
+        canvas.width = tmp.width;
+        canvas.height = tmp.height;
+        canvas.getContext('2d').drawImage(tmp, 0, 0);
+        tmp.width = 0; tmp.height = 0;
+      } else {
+        await renderPageToCanvas(pdf, meta.idx, canvas, scale);
+      }
       meta.rendered = true;
+      meta.factor = factor;
     } catch (err) {
       console.error('[Shinkansen] reader render page failed', meta.idx, err);
     }
@@ -371,39 +415,64 @@ export async function renderReader(doc, originalPdfDoc, originalArrayBuffer, ori
       sync.destroy();
       sync = setupScrollSync(originalCol, translatedCol);
       sync.setEnabled(syncEnabled);
+      // 已畫好的頁面解析度不合新縮放的 → 重畫（放大後補足清晰度 / 大幅縮小後釋放記憶體）。
+      // 還沒畫的頁面進可視區時自然會用新縮放畫
+      const needed = renderFactorForZoom(z);
+      for (const [pageEl, m] of pageMeta) {
+        if (m.rendered && needsRerenderForFactor(m.factor, needed)) enqueueRender(pageEl, true);
+      }
       return z;
     },
     getZoom() { return currentZoom; },
     getTranslatedPdfBytes() { return translatedBytes; },
     getTranslatedPdfFilename() { return translatedFilename; },
     async retryAllFailed() {
-      // 收集所有 failed block(帶所在頁索引),逐個 translateSingleBlock
-      const failed = [];
+      // 失敗段落重試與主翻譯走同一條 translateDocument（blockFilter 只挑失敗段）：分批、輸出語言
+      // 驗證、佔位符修復、用量紀錄都是同一份實作。原本這裡另有一套「一段一個請求」的送翻：
+      // 一整批 50 段失敗時按一次重試就送 50 個請求，兩套邏輯也各修各的
+      const failed = new Map(); // block → 所在頁索引
       for (let pi = 0; pi < doc.pages.length; pi++) {
         for (const b of doc.pages[pi].blocks) {
-          if (TRANSLATABLE_TYPES.has(b.type) && b.translationStatus === 'failed') {
-            failed.push({ block: b, pageIdx: pi });
-          }
+          if (TRANSLATABLE_TYPES.has(b.type) && b.translationStatus === 'failed') failed.set(b, pi);
         }
+      }
+      if (failed.size === 0) return { total: 0, success: 0 };
+      // 已換檔（destroy）時中止，不再繼續燒 API
+      retryAbort = new AbortController();
+      let retrySummary = null; // 這輪重試的用量（併回翻譯紀錄用，translate.js mergeRetryIntoSummary）
+      try {
+        retrySummary = await translateDocument(doc, {
+          modelOverride, engine, glossary, extraPrompt, batchSize,
+          signal: retryAbort.signal,
+          blockFilter: (b) => failed.has(b),
+        });
+      } catch (err) {
+        // 整輪失敗（例：引擎不支援文件翻譯）：被重設成待翻的段落標回失敗，重試入口才不會消失
+        const msg = (err && err.message) || String(err);
+        for (const b of failed.keys()) {
+          if (b.translationStatus !== 'done') { b.translationStatus = 'failed'; b.translationError = msg; }
+        }
+      } finally {
+        retryAbort = null;
       }
       let success = 0;
       const successPages = new Set();  // review G5:只重繪含重翻成功 block 的頁
-      for (const { block, pageIdx } of failed) {
-        if (destroyed) return { total: failed.length, success }; // 已換檔，停止燒 API
-        const r = await translateSingleBlock(block, { modelOverride, engine, glossary, extraPrompt, filename: doc.meta?.filename || null });
-        if (r.ok) { success++; successPages.add(pageIdx); }
+      for (const [block, pageIdx] of failed) {
+        if (block.translationStatus === 'done') { success++; successPages.add(pageIdx); }
       }
+      if (destroyed) return { total: failed.size, success, summary: retrySummary };
       // 至少有 1 個重翻成功 → 重建譯文 PDF + 只重繪變動頁
       if (success > 0 && !destroyed) {
         await regenerateTranslatedPdf();
         if (!destroyed) await rerenderRightColumn(successPages);
       }
       if (!destroyed) emitFailedCount();
-      return { total: failed.length, success };
+      return { total: failed.size, success, summary: retrySummary };
     },
     renderAllPages,  // 批次驗收 / debug 工具用,production 不呼叫(review G5)
     destroy() {
       destroyed = true;
+      if (retryAbort) retryAbort.abort();
       sync.destroy();
       leftIO.disconnect();
       rightIO.disconnect();

@@ -37,7 +37,7 @@ function _sk_shouldDisableInFrame(isFrame, width, height, visible) {
 //
 // 為什麼不放在載入期的 iframe gate:content script 注入時播放器 JS 還沒建出 <video>,
 // 那時判不出來。改在翻譯入口(translatePage / translatePageGoogle)判,DOM 已完整。
-const _SK_EMBED_PLAYER_TEXT_LIMIT = 200;
+var _SK_EMBED_PLAYER_TEXT_LIMIT = 200; // var：延後啟用會在同一個 world 重跑本檔，const 重複宣告會 throw
 function _sk_isEmbeddedPlayerFrame(doc, win) {
   try {
     if (!win || win === win.top) return false;   // 主 frame 永遠不套用
@@ -46,6 +46,20 @@ function _sk_isEmbeddedPlayerFrame(doc, win) {
     return text.length < _SK_EMBED_PLAYER_TEXT_LIMIT;
   } catch (_e) {
     return false;   // 判斷失敗一律放行,不因守門邏輯本身讓翻譯功能消失
+  }
+}
+
+// ─── 文字編輯器 frame 不翻（pure function 設計，給 spec unit-test 用）───
+// 網頁後台的所見即所得編輯器常把編輯區做成 about:blank / srcdoc iframe，整份 body 可編輯。
+// 翻下去等於改掉使用者正在寫的草稿，存檔就送出去了。判準是 frame 整份文件處於可編輯狀態
+//（designMode，或 html / body 可編輯）；頁面裡局部的 contenteditable 由段落偵測另外排除。
+function _sk_isEditorFrame(doc, win) {
+  try {
+    if (!win || win === win.top || !doc) return false;   // 主 frame 不套用
+    if (String(doc.designMode).toLowerCase() === 'on') return true;
+    return !!(doc.body?.isContentEditable || doc.documentElement?.isContentEditable);
+  } catch (_e) {
+    return false;
   }
 }
 
@@ -82,7 +96,30 @@ function _sk_isNonHtmlDocument(doc) {
   }
 }
 
-if (window.__shinkansen_loaded) {
+// ─── 被尺寸 gate 擋下的 frame：之後長大就補啟用 ───
+// gate 只在注入當下量一次，但 frame 當下的尺寸不一定是最終尺寸：跨來源 iframe 在獨立 process，
+// 父頁的版面尺寸晚一點才送到，剛載入時 innerWidth / innerHeight 可能是 0×0；分頁籤、彈窗、
+// 閱讀器這類 iframe 則是先隱藏、點開才有尺寸。只判一次會讓它們永久不翻。
+// 做法：不合格的 frame 只留 resize listener 與幾次短暫複查，合格時請 background 對本 frame
+// 重新注入整組 content script（模組不預先載入，廣告小 frame 維持零負擔）。
+// 複查計時器補 resize 收不到的情況：<html> 先 visibility:hidden 再顯示、document.open() 清掉 listener。
+function _sk_watchFrameUntilEligible() {
+  let requested = false;
+  const check = () => {
+    if (requested || _sk_isCurrentFrameDisabled()) return;
+    requested = true;
+    window.removeEventListener('resize', check);
+    window.__shinkansen_late_enable = true;
+    try {
+      const p = browser.runtime.sendMessage({ type: 'ENABLE_FRAME' });
+      p?.catch?.(() => {});
+    } catch (_e) { /* extension 已 reload，這個 frame 維持停用 */ }
+  };
+  window.addEventListener('resize', check);
+  for (const ms of [100, 500, 1500, 4000]) setTimeout(check, ms);
+}
+
+if (window.__shinkansen_loaded && !(window.__shinkansen_late_enable && window.__SK?.disabled)) {
   // 防止重複載入（SPA 框架可能重新注入 content script）
 } else if (_sk_isCurrentFrameDisabled() || _sk_isNonHtmlDocument(document)) {
   // 在不合格 iframe 內（廣告/分析/cookie consent 等）或非 HTML 文件（RSS/XML feed 等），
@@ -93,6 +130,7 @@ if (window.__shinkansen_loaded) {
     shouldDisableInFrame: _sk_shouldDisableInFrame,
     isEmbeddedPlayerFrame: _sk_isEmbeddedPlayerFrame,
   };
+  if (!window.__shinkansen_late_enable && !_sk_isNonHtmlDocument(document)) _sk_watchFrameUntilEligible();
 } else {
   window.__shinkansen_loaded = true;
 
@@ -102,6 +140,13 @@ if (window.__shinkansen_loaded) {
   SK.disabled = false;
   SK.shouldDisableInFrame = _sk_shouldDisableInFrame;
   SK.isEmbeddedPlayerFrame = _sk_isEmbeddedPlayerFrame;
+  SK.isEditorFrame = _sk_isEditorFrame;
+  // srcdoc / about:blank / blob: frame 的 location.hostname 是空字串，網域規則改看繼承來的 origin
+  //（opaque origin 是字串 'null'，解析失敗回空字串＝不命中任何規則）
+  SK.getFrameHostname = function getFrameHostname(win = window) {
+    if (win.location.hostname) return win.location.hostname;
+    try { return new URL(win.origin).hostname; } catch (_e) { return ''; }
+  };
   SK.EMBED_PLAYER_TEXT_LIMIT = _SK_EMBED_PLAYER_TEXT_LIMIT;
 
   // ─── 共用狀態 ──────────────────────────────────────────
@@ -155,9 +200,9 @@ if (window.__shinkansen_loaded) {
     //   wrapper 時 re-append 用。Map<originalEl, wrapperEl>
     translatedMode: null,
     translationCache: new Map(),
-    // P1 (v1.8.59): 翻譯目標語言。content.js translatePage 開始時從 storage 注入。
-    //   預設 'zh-TW' 維持 v1.8.58 之前行為——content-detect.js isCandidateText 的
-    //   isAlreadyInTarget 檢查在 STATE 尚未 hydrate 前 fallback 到 zh-TW(跳繁中段)。
+    // P1 (v1.8.59): 翻譯目標語言。每次翻譯開始時由 SK.applyTranslateDisplaySettings 寫入；
+    //   頁面載入時先由 SK.hydrateTargetLanguage 寫一次（字幕 / 提示訊息在整頁翻譯跑之前就會讀）。
+    //   這裡的 'zh-TW' 只是 storage 讀回來之前的占位值。
     targetLanguage: 'zh-TW',
     // 注入前 element 的 lang attribute 原值(null = 原本沒設)。譯文注入時把 el lang
     // 設為 targetLanguage 讓瀏覽器選對 CJK 字形變體(避免 zh-TW 頁面下日文譯文用到
@@ -228,7 +273,7 @@ if (window.__shinkansen_loaded) {
   //   兩份完全相反——storage 未寫入的窗口按快速鍵，實際模型與 UI 顯示相反。
   //   一致性由 test/jest-unit/default-presets-mirror.test.cjs 鎖住）。
   SK.DEFAULT_PRESETS = [
-    { slot: 1, engine: 'gemini', model: 'gemini-3.8-flash', label: 'Flash' },
+    { slot: 1, engine: 'gemini', model: 'gemini-helium', label: 'Helium' },
     { slot: 2, engine: 'gemini', model: 'gemini-3.1-flash-lite', label: 'Flash Lite' },
     { slot: 3, engine: 'google', model: null, label: 'Google MT' },
   ];
@@ -433,6 +478,81 @@ if (window.__shinkansen_loaded) {
     } catch (_) { return false; }
   };
 
+  // 這份 content script 是否跑在分頁的頂層 frame。all_frames 注入後每個合格 iframe 都跑同一份
+  // 程式；「分頁層級」的事（回答工具列選單的狀態查詢、重新載入時清掉延續翻譯、擷取整頁內容、
+  // 沒有內容時的錯誤提示）只由頂層負責，一律以此判斷，不各自寫 window.top 比較
+  SK.isTopFrame = (() => {
+    try { return window === window.top; } catch (_) { return true; }
+  })();
+
+  // ─── 影片字幕「本分頁開關」與字幕設定同步（X / Google Drive 共用）──────────
+  // 兩站的字幕翻譯都共用 ytSubtitle 設定，也都有一個「只影響本分頁、不寫 storage」的開關
+  //（工具列圖示選單的 SET_TAB_SUBTITLE）。這套規則原本兩個檔案各寫一份，改一邊漏一邊
+  //（關掉後譯文還在、其他欄位變更把本分頁開關蓋回全域值），所以規則只寫在這裡：
+  //   - 讓位（同頁另一份較高版本勝出）後不可再被任何來源重新啟用
+  //   - 全域設定變更只在 autoTranslate「欄位本身」新舊值不同時才套到本分頁——ytSubtitle 是
+  //     整包寫入，調字幕大小、換引擎也會觸發 onChanged，照 newValue 無條件套用會蓋掉本分頁開關
+  //   - 引擎 / 模型先更新，再套開關：重開時接著翻的那一輪要用新設定
+  //   - 字幕雙語對照跟隨整頁 displayMode === 'dual'
+  // 狀態本身仍由各站自己持有（read / write），站點特有的動作經回呼進來：
+  //   onEnabled / onDisabled — 開關真的變動時（開：續翻 / 恢復顯示；關：收掉譯文）
+  //   onToggled(source) — 變動後的收尾（重繪、記錄），source 為 'tab'（選單）或 'global'（設定頁）
+  SK.createSubtitleTabSwitch = function createSubtitleTabSwitch({ read, write, isStoodDown, onEnabled, onDisabled, onToggled }) {
+    // 回傳是否有變動
+    function set(enabled) {
+      const next = !isStoodDown() && !!enabled;
+      if (next === read()) return false;
+      write(next);
+      if (next) onEnabled?.(); else onDisabled?.();
+      return true;
+    }
+    // 工具列圖示選單 / Debug Bridge 的入口：只改本分頁，回傳本分頁目前狀態
+    function setFromTab(enabled) {
+      if (set(!!enabled)) onToggled?.('tab');
+      return read();
+    }
+    // runtime 接線（各站通過自己的 host / frame 判斷後才呼叫，一個 frame 只接一次）：
+    //   onSubtitleSettings(ytSubtitle, { initial }) — 引擎 / 模型等其餘欄位
+    //   onDisplayMode(isDual, { initial }) / onTargetLanguage(value) / onLoaded() — 初次載入完成
+    function wire({ onSubtitleSettings, onDisplayMode, onTargetLanguage, onLoaded } = {}) {
+      // 訊息型別兩站共用（兩站不會同頁）。GET 讓選單顯示本分頁實際狀態而非全域設定值
+      browser.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+        if (msg?.type === 'GET_TAB_SUBTITLE') {
+          sendResponse({ enabled: read() });
+          return;
+        }
+        if (msg?.type === 'SET_TAB_SUBTITLE') {
+          sendResponse({ enabled: setFromTab(msg.payload?.enabled) });
+        }
+      });
+      (async () => {
+        try {
+          const { ytSubtitle = {}, displayMode, targetLanguage } =
+            await browser.storage.sync.get(['ytSubtitle', 'displayMode', 'targetLanguage']);
+          onTargetLanguage?.(targetLanguage);
+          // 初次載入直接寫狀態、不走 set：此時還沒有東西可續翻 / 可收
+          write(!isStoodDown() && ytSubtitle.autoTranslate !== false);
+          onSubtitleSettings?.(ytSubtitle, { initial: true });
+          onDisplayMode?.(displayMode === 'dual', { initial: true });
+          onLoaded?.();
+        } catch { /* 維持預設 */ }
+      })();
+      browser.storage.onChanged.addListener((changes, area) => {
+        if (area !== 'sync') return;
+        if (changes.targetLanguage) onTargetLanguage?.(changes.targetLanguage.newValue);
+        if (changes.ytSubtitle) {
+          const next = changes.ytSubtitle.newValue || {};
+          const nextAuto = next.autoTranslate !== false;
+          const prevAuto = (changes.ytSubtitle.oldValue || {}).autoTranslate !== false;
+          onSubtitleSettings?.(next, { initial: false });
+          if (nextAuto !== prevAuto && set(nextAuto)) onToggled?.('global');
+        }
+        if (changes.displayMode) onDisplayMode?.(changes.displayMode.newValue === 'dual', { initial: false });
+      });
+    }
+    return { set, setFromTab, wire };
+  };
+
   SK.safeSendMessage = function safeSendMessage(msg) {
     if (!SK.isExtensionContextAlive()) return Promise.resolve(undefined);
     try {
@@ -448,6 +568,54 @@ if (window.__shinkansen_loaded) {
       if (m.includes('Extension context invalidated')) return Promise.resolve(undefined);
       return Promise.reject(err);
     }
+  };
+
+  // ─── 字幕批次送出：帶逾時上限的 sendMessage ─────────────
+  // 字幕翻譯批次（YouTube 視窗批次 / 即時補翻）等的是「一則訊息的回覆」。背景那端被系統
+  // 回收（iOS 上會發生）而這個 promise 沒有被拒絕時，等待的那一方永遠等不到結果：該視窗
+  // 一直掛在「翻譯中」的簿記裡，到重新整理前都不會再送、畫面也沒有譯文。
+  // 這裡只加「等多久就放棄」的上限，不做任何讓背景保持存活的事。
+  // 逾時回傳的形狀與背景回報失敗時相同（ok: false + 錯誤碼），呼叫端不必另寫分支，
+  // 直接走既有的「這一批失敗」路徑（記 log、視窗留待重試）。
+  // 上限取 120 秒：背景對單次請求自己有逾時（45 秒，自訂模型 90 秒）並重試一次，正常情況
+  // 會在這之前回來；等超過這個時間的字幕對目前播放位置也早已過期，視窗留待重試即可。
+  // SK._subtitleBatchTimeoutMs 是 regression spec 縮短逾時用的覆寫點。
+  SK.SUBTITLE_BATCH_TIMEOUT_MS = 120000;
+  SK.sendSubtitleBatch = function sendSubtitleBatch(msg) {
+    const ms = SK._subtitleBatchTimeoutMs || SK.SUBTITLE_BATCH_TIMEOUT_MS;
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({
+        ok: false,
+        error: `subtitle batch timeout (${ms}ms)`,
+        errorCode: 'timeout',
+        errorParams: { ms },
+        timedOut: true,
+      }), ms);
+    });
+    return Promise.race([SK.safeSendMessage(msg), timeout]).finally(() => clearTimeout(timer));
+  };
+
+  // ─── 串流批次的看門狗逾時（網頁翻譯與 YouTube 字幕共用）──────────
+  // 串流批次從送出到結束分三個階段，各自「多久沒動靜就放棄、改走非串流重送」：
+  //   waiting  ：還沒收到背景的 STREAMING_FIRST_CHUNK。背景在送出 API 請求「之前」就會送這則
+  //              訊息（好讓其餘批次立刻並行送出），正常是幾毫秒內到；等不到代表背景沒在動
+  //   started  ：背景已開始、但還沒有任何一段由 API 產生的譯文。API 卡住時就停在這一段，
+  //              上限取短（8 秒）讓頁首 / 目前字幕不要空等。量測（lite 模型）首段回應
+  //              0.33–1.07 秒，8 秒留有餘裕。會先思考再輸出的模型首段本來就慢，背景會在
+  //              FIRST_CHUNK 帶 slowStart，這時沿用較長的上限，避免把正常的思考時間誤判成
+  //              卡住（誤判會中斷串流再重送一次，多花一次請求的費用）
+  //   streaming：已有 API 產生的譯文到達。之後段與段之間正常不到 1 秒，20 秒沒動靜視為卡死
+  // 快取直接回推的段落不算「API 產生的譯文」（背景帶 fromCache）。
+  // SK._streamIdleTimeoutMs / SK._streamStartTimeoutMs 是 regression spec 縮短逾時的覆寫點
+  // （前者蓋全部階段，後者只蓋 waiting / started）。
+  SK.STREAM_START_TIMEOUT_MS = 8000;
+  SK.STREAM_IDLE_TIMEOUT_MS = 20000;
+  SK.streamWatchdogMs = function streamWatchdogMs(stage, slowStart) {
+    if (SK._streamIdleTimeoutMs) return SK._streamIdleTimeoutMs;
+    if (stage === 'streaming') return SK.STREAM_IDLE_TIMEOUT_MS;
+    if (stage === 'started' && slowStart) return SK.STREAM_IDLE_TIMEOUT_MS;
+    return SK._streamStartTimeoutMs || SK.STREAM_START_TIMEOUT_MS;
   };
 
   // ─── 共用常數 ──────────────────────────────────────────
@@ -613,10 +781,28 @@ if (window.__shinkansen_loaded) {
   SK.DEFAULT_UNITS_PER_BATCH = 40;
   SK.DEFAULT_CHARS_PER_BATCH = 7000;
   // 目標語言合法清單：鏡像 lib/storage.js TARGET_LANGUAGES（content script 無法 import）。
-  // content.js applyTranslateDisplaySettings 讀它判 settings.targetLanguage 合不合法，不合法退回
-  // 'zh-TW'——新增 target language 時這裡沒跟到，整頁 / Google / 懸停三條路徑全部翻成繁中
+  // SK.resolveTargetLanguage 讀它判 settings.targetLanguage 合不合法，不合法改依瀏覽器語言
+  // 推導——新增 target language 時這裡沒跟到，網頁端會把該語言當成沒設定
   //（CLAUDE.md §20 第 9 項；test/unit/target-languages-mirror.spec.js 鎖兩邊字面相等）
   SK.TARGET_LANGUAGES = ['zh-TW', 'zh-CN', 'en', 'ja', 'ko', 'es', 'fr', 'de'];
+  // storage 裡的 targetLanguage → 實際目標語言。與 lib/storage.js getSettings 同規則：合法值採信，
+  // 沒存過 / 不合法依 navigator.language 推導（i18n 內的 NAV_LANG_RULES 鏡像）。content 端一律走
+  // 這裡，不可自己 fallback 'zh-TW'——使用者沒在選單選過語言時 storage 沒有這把 key，寫死繁中會跟
+  // background 的實際譯文語言不一致（issue #82：lang 標錯、簡中頁被自動轉繁）
+  SK.resolveTargetLanguage = function resolveTargetLanguage(saved) {
+    if (typeof saved === 'string' && SK.TARGET_LANGUAGES.includes(saved)) return saved;
+    return SK.i18n.langFromNavigator((typeof navigator !== 'undefined' && navigator.language) || 'en');
+  };
+  // 頁面載入時把 STATE.targetLanguage 從占位值換成實際值。讀回來之前若已有翻譯流程寫過就不覆蓋
+  SK.hydrateTargetLanguage = async function hydrateTargetLanguage() {
+    const placeholder = SK.STATE.targetLanguage;
+    try {
+      const { targetLanguage } = await browser.storage.sync.get('targetLanguage');
+      if (SK.STATE.targetLanguage === placeholder) {
+        SK.STATE.targetLanguage = SK.resolveTargetLanguage(targetLanguage);
+      }
+    } catch (_) { /* extension context 失效等，維持占位值 */ }
+  };
   SK.DEFAULT_MAX_CONCURRENT = 10;
   SK.DEFAULT_MAX_TOTAL_UNITS = 1000;
   // v1.7.2: batch 0 專用較小 limit;batch 1+ 仍用 DEFAULT_*_PER_BATCH 維持並行吞吐。
@@ -776,8 +962,22 @@ if (window.__shinkansen_loaded) {
   // Rescan 常數
   SK.RESCAN_DELAYS_MS = [1200, 3000];
 
-  // CJK 字元匹配 pattern（serialize 用）
+  // ─── CJK 字元類（單一資料源）─────────────────────────
+  // 各處用途不同、範圍刻意不同，不要互相替換：
+  //   SK.CJK_CHAR — 「CJK 排版字元」：漢字（含相容表意）+ CJK 標點 \u3000-\u303F + 全形 / 半形
+  //     字元區 \uFF00-\uFFEF。序列化層清「佔位符與 CJK 字元之間的多餘空白」用，標點與全形
+  //     字元旁的空白同樣要清，所以範圍最寬
+  //   SK.HAN_CLASS — 「漢字」：統一表意 \u4E00-\u9FFF + 擴充 A \u3400-\u4DBF。簡繁判定
+  //     與「漢字與拉丁字之間補空格」用，不含假名 / 諺文 / 標點
+  //   SK.EA_LETTER_CLASS — 「東亞文字」：漢字 + 平假名 / 片假名 \u3040-\u30FF + 諺文音節
+  //     \uAC00-\uD7AF。「這段字是不是 CJK 為主」的字數門檻判斷用（CJK 資訊密度高，門檻較低）
+  // 兩個 *_CLASS 是字元類「內容」（不含中括號），用 new RegExp('[' + … + ']') 組；
+  // 另有兩處刻意自成一格、未併入：
+  //   content-serialize.js _cjkLatinTailEndsCjk — 漢字 + 相容表意 + 半形片假名（譯文尾端判斷）
+  //   content-inject.js AD_CJK_EDGE_RE — 漢字 + 相容表意（與文件翻譯的術語對照裁剪規則同步）
   SK.CJK_CHAR = '[\\u3400-\\u9fff\\uf900-\\ufaff\\u3000-\\u303f\\uff00-\\uffef]';
+  SK.HAN_CLASS = '\\u3400-\\u4DBF\\u4E00-\\u9FFF';
+  SK.EA_LETTER_CLASS = SK.HAN_CLASS + '\\u3040-\\u30FF\\uAC00-\\uD7AF';
 
   // ─── locale-aware 字體 fallback ──────────────────────
   // 站點若 hardcode 單一 locale 字體(例 upmedia.mg 的 "Noto Serif TC" 開頭 stack)

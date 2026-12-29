@@ -241,13 +241,16 @@
   // convertOnly 成功路徑查詢(SK.shouldHideZhConvertToast)。預設 true(不顯示)。
   let hideZhConvertToast = true;
 
+  // 提示訊息語言跟著 STATE.targetLanguage；放在 content-youtube / content-x 之前載入，字幕路徑也讀得到
+  SK.hydrateTargetLanguage();
+
   browser.storage.sync.get(['toastOpacity', 'toastPosition', 'toastAutoHide', 'showProgressToast', 'hideZhConvertToast']).then((s) => {
     applyToastOpacity(s.toastOpacity);
     applyToastPosition(s.toastPosition);
     if (typeof s.toastAutoHide === 'boolean') toastAutoHide = s.toastAutoHide;
     if (typeof s.showProgressToast === 'boolean') showProgressToast = s.showProgressToast;
     if (typeof s.hideZhConvertToast === 'boolean') hideZhConvertToast = s.hideZhConvertToast;
-  });
+  }).catch(() => { /* 讀不到設定（擴充功能重新載入後的殘留頁面等）就維持預設值 */ });
   browser.storage.onChanged.addListener((changes, area) => {
     if (area === 'sync' && changes.toastOpacity) {
       applyToastOpacity(changes.toastOpacity.newValue);

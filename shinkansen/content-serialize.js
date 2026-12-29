@@ -72,6 +72,57 @@
     });
   };
 
+  // 媒體夾在文字中間（文字 → 圖 → 文字）。注入端「保留原媒體節點、譯文塞進最長文字節點」
+  // 的做法只適用媒體在文字前面或後面；夾在中間時譯文會併成一塊，圖全被擠到同一側（issue #75）。
+  // 只有 SVG 圖示時不算：沿用原本保留節點的做法，不為圖示增加送翻標記。
+  SK.hasMediaBetweenText = function hasMediaBetweenText(el) {
+    if (!el || !SK.containsMediaLike(el)) return false;
+    const walker = el.ownerDocument.createTreeWalker(
+      el, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(n) {
+          if (n.nodeType === Node.TEXT_NODE) {
+            return (n.nodeValue || '').trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+          }
+          if (SK.isSvgElement(n) || SK.HARD_EXCLUDE_TAGS.has(n.tagName)) return NodeFilter.FILTER_REJECT;
+          return SK.isMediaLikeElement(n) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        },
+      });
+    let seenText = false;
+    let mediaAfterText = false;
+    let n;
+    while ((n = walker.nextNode())) {
+      if (n.nodeType !== Node.TEXT_NODE) {
+        if (seenText) mediaAfterText = true;
+      } else if (!mediaAfterText) {
+        seenText = true;
+      } else if (!n.parentElement || !SK.isMediaLikeElement(n.parentElement)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 網頁 element 單元送翻前的序列化。replaceInPlace = 譯文會原地取代原文（單語 / 簡繁轉換）。
+  // 媒體夾在文字中間時讓媒體也進佔位符，譯文回來後圖回到原本的位置；放回的是原節點、不是
+  // 複本，頁面腳本掛在圖上的監聽（延遲載入、點擊放大）才不會失效。
+  // 兩種情況維持不送媒體標記：雙語（原文連圖原封不動，譯文區塊不該再多一份圖）、框架管理中的
+  // 元素（走逐文字節點改寫，原圖本來就不動）。
+  SK.serializeElementUnit = function serializeElementUnit(el, opts) {
+    if (opts && opts.replaceInPlace && SK.hasMediaBetweenText(el) && !SK.isFrameworkManaged?.(el)) {
+      return serializeNodeIterable(el.childNodes, {
+        preserveNewlines: shouldPreserveTextNewlines(el),
+        imgAsSlot: true,
+        reuseMedia: true,
+      });
+    }
+    if (!SK.hasPreservableInline(el)) {
+      // innerText 兜底：SVG 等非 HTML 元素沒有 innerText(偵測端已擋，這裡防禦
+      // 其他來源的 unit),undefined.trim() 會讓整批序列化 throw、全頁翻譯失敗
+      return { text: (el.innerText ?? el.textContent ?? '').trim(), slots: [] };
+    }
+    return SK.serializeWithPlaceholders(el);
+  };
+
   // ─── Google Translate 專用序列化 ──────────────────────
   // 只標記 <a> 連結（用【N】/【/N】）與 atomic 元素（用【*N】），
   // 其他 span/b/i/abbr 直接遞迴取文字（不加標記）。
@@ -318,7 +369,10 @@
               out += gtTok('', idx);
               for (const ac of child.childNodes) {
                 if (ac.nodeType === Node.TEXT_NODE) {
-                  out += gtText(ac.nodeValue);
+                  // 與上方主路徑的文字節點同一套處理：pre / pre-wrap / pre-line 下 \n 是視覺換行，
+                  // 轉成與 BR 共用的 \u0001 sentinel，否則會被後面的空白收合壓成空格
+                  const _atv = gtText(ac.nodeValue);
+                  out += preserveNewlines ? _atv.replace(/\n/g, '\u0001') : _atv;
                 } else if (ac.nodeType === Node.ELEMENT_NODE) {
                   if (SK.HARD_EXCLUDE_TAGS.has(ac.tagName)) continue;
                   // BR 輸出 \u0001 sentinel(與主路徑 / LLM 路徑一致)。批次 8 A10 審視:原字面
@@ -451,9 +505,12 @@
   SK.ensureCJKSlotSpacing = function ensureCJKSlotSpacing(s) {
     if (!targetUsesCjkLatinSpacing()) return s;
     return s
-      .replace(/([一-鿿㐀-䶿])(⟦\*?\d+⟧)/g, '$1 $2')
-      .replace(/(⟦[/*]\d+⟧)([一-鿿㐀-䶿])/g, '$1 $2');
+      .replace(_HAN_BEFORE_SLOT_RE, '$1 $2')
+      .replace(_HAN_AFTER_SLOT_RE, '$1 $2');
   };
+  // 漢字範圍見 content-ns.js SK.HAN_CLASS（String.replace 每次呼叫會重設 g regex 的 lastIndex，可共用）
+  const _HAN_BEFORE_SLOT_RE = new RegExp('([' + SK.HAN_CLASS + '])(⟦\\*?\\d+⟧)', 'g');
+  const _HAN_AFTER_SLOT_RE = new RegExp('(⟦[/*]\\d+⟧)([' + SK.HAN_CLASS + '])', 'g');
 
   // 「漢字與拉丁字之間補空格」是中文排版慣例，只對中文 target 做。日文 / 韓文譯文同樣含漢字，
   // 不 gate 的話同一句內「漢字結尾補、假名結尾不補」，空格時有時無
@@ -557,6 +614,7 @@
     let out = '';
     const preserveNewlines = !!(opts && opts.preserveNewlines);
     const imgAsSlot = !!(opts && opts.imgAsSlot);
+    const reuseMedia = !!(opts && opts.reuseMedia);
     const codeAsPaired = !!(opts && opts.codeAsPaired);
     const splitSkip = { node: null, len: 0 };
     function walk(nodeList) {
@@ -662,7 +720,10 @@
           if (imgAsSlot && (child.tagName === 'IMG' || SK.isMediaLikeElement(child)
               || SK.isTextlessMediaWrapper(child))) {
             const idx = slots.length;
-            slots.push({ atomic: true, node: child.cloneNode(true) });
+            // reuseMedia（見 serializeElementUnit）：放回原節點而不是複本
+            slots.push(reuseMedia
+              ? { atomic: true, reuseNode: true, node: child }
+              : { atomic: true, node: child.cloneNode(true) });
             out += PH_OPEN + '*' + idx + PH_CLOSE;
             continue;
           }
@@ -1011,6 +1072,8 @@
   //   deserialize 後 visual = 「轉播權https://...」(無 space)
   // 修法:append slot element 進 frag 之前,查 frag tail 結尾若 CJK + 此 slot 整段
   // textContent 開頭是 Latin,給 tail 補一個 space。
+  // 範圍刻意自成一格（漢字 \u3400-\u9FFF + 相容表意 \uF900-\uFAFF + 半形片假名 \uFF66-\uFF9F），
+  // 與 SK.HAN_CLASS / SK.EA_LETTER_CLASS 都不同，見 content-ns.js 的 CJK 字元類說明
   function _cjkLatinTailEndsCjk(textValue) {
     return /[㐀-鿿豈-﫿ｦ-ﾟ]$/.test(textValue || '');
   }
@@ -1113,6 +1176,10 @@
           frag.appendChild(btn);
           if (matchedRef.used) matchedRef.used.add(idx);
           matchedRef.count++;
+        } else if (slot && slot.atomic && slot.node && matchedRef.used && matchedRef.used.has(idx)) {
+          // 同一個 atomic 佔位符在譯文裡重複出現（模型把 ⟦*N⟧ 多寫一次）：只放第一次。
+          // 每個 slot 在原文只有一顆，再 clone 一份會讓註腳上標、行內程式碼、emoji 圖變兩個；
+          // atomic + reuseNode 的活節點則會被第二次 append 搬到後面的位置
         } else if (slot && slot.atomic && slot.node) {
           if (matchedRef.used) matchedRef.used.add(idx);
           // atomic + reuseNode(零文字 BUTTON)：注回原 el 的用途放活的原 node
@@ -1130,8 +1197,25 @@
         const idx = Number(m[1]);
         const inner = m[2];
         const slot = slots[idx];
+        const atomicAlreadyPlaced = !!(slot && slot.atomic && matchedRef.used && matchedRef.used.has(idx));
         if (slot && matchedRef.used) matchedRef.used.add(idx);
-        if (slot && slot.reuseNode && slot.node && cloneReuse) {
+        if (atomicAlreadyPlaced) {
+          // 這個 atomic slot 前面已經放過一次（同 m[3] 臂的重複去重）：不再放第二顆
+        } else if (slot && slot.atomic && slot.node) {
+          // atomic slot 被模型寫成配對形式 ⟦N⟧…⟦/N⟧：整顆原樣放回，不看 inner。
+          // 必須排在下面兩個 reuseNode 分支之前——atomic + reuseNode 的 slot（零文字圖示按鈕、
+          // 表單控制項、活媒體節點）若先落進 reuseNode 分支，會被當成「殼」清空子節點再塞 inner，
+          // 選單選項 / 圖示就此消失，而且清的是頁面上的活節點，還原也救不回。
+          // 同 m[3] 臂：atomic + reuseNode 在非 cloneReuse 用途放活節點
+          const cloned = (slot.reuseNode && !cloneReuse) ? slot.node : slot.node.cloneNode(true);
+          if (_isInlineImgNode(cloned)) {
+            _appendInlineImg(frag, cloned);
+          } else {
+            _maybePadCjkLatinSpace(frag, cloned);
+            frag.appendChild(cloned);
+          }
+          matchedRef.count++;
+        } else if (slot && slot.reuseNode && slot.node && cloneReuse) {
           // 非注回原 el 的用途：clone 殼重建，不動原 node(見 deserializeWithPlaceholders 註解)
           const shell = slot.node.cloneNode(false);
           shell.appendChild(parseSegment(inner, slots, matchedRef, cloneReuse));
@@ -1166,16 +1250,6 @@
           _maybePadCjkLatinSpace(frag, shell);
           frag.appendChild(shell);
           if (splitRest) frag.appendChild(document.createTextNode(splitRest));
-          matchedRef.count++;
-        } else if (slot && slot.atomic && slot.node) {
-          // 同上 m[3] 臂：atomic + reuseNode 在非 cloneReuse 用途放活節點
-          const cloned = (slot.reuseNode && !cloneReuse) ? slot.node : slot.node.cloneNode(true);
-          if (_isInlineImgNode(cloned)) {
-            _appendInlineImg(frag, cloned);
-          } else {
-            _maybePadCjkLatinSpace(frag, cloned);
-            frag.appendChild(cloned);
-          }
           matchedRef.count++;
         } else {
           const innerFrag = parseSegment(inner, slots, matchedRef, cloneReuse);

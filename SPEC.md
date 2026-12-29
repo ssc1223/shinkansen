@@ -6,7 +6,7 @@
 - 建立日期：2026-04-08
 - 最後更新：2026-11-17（v2.7.0）
 - 目標平台：Chrome / Firefox / Safari（macOS）/ Safari（iOS・iPadOS），四平台共用同一份 source（Manifest V3）
-- 目前 Extension 版本：2.8.5
+- 目前 Extension 版本：2.9.2
 
 ---
 
@@ -31,15 +31,15 @@ Shinkansen 是一款瀏覽器擴充功能（Chrome / Firefox / Safari），將�
 
 ## 2. 功能範圍
 
-### 2.1 已實作（v2.8.5 為止）
+### 2.1 已實作（v2.9.2 為止）
 
 詳細版本歷史見 [`CHANGELOG.md`](CHANGELOG.md)。
 
 | 功能區塊 | 狀態 | 簡述 |
 |---------|------|------|
-| 網頁翻譯 | ✅ | Option+S / Option+A（Gemini）/ Option+D（Google Translate）三組快速鍵；單語覆蓋 / 雙語對照雙模式；漸進分批注入；還原原文 |
+| 網頁翻譯 | ✅ | Option+S / Option+A（Gemini）/ Option+D（Google Translate）三組快速鍵；單語覆蓋 / 雙語對照雙模式；漸進分批注入；還原原文；含頁面內嵌的框架（iframe，§4.1） |
 | 雙語對照模式 | ✅ | 譯文以 wrapper 形式附在原段落後；4 種視覺標記；顯示模式同時決定字幕雙語與否 |
-| YouTube 字幕翻譯 | ✅ | 自動偵測字幕即時翻譯；自動以影片原始語言的字幕為翻譯來源（依自動字幕、原音音軌、影片標題判斷，避開 YouTube 自動翻譯與配音語言的字幕）；影片原音已是目標語言（例如中文影片、目標繁中）卻沒有明確標示為目標語言的字幕時（只有簡中、只標「中文」分不出繁簡，或只剩配音語言的字幕）不翻譯，並關掉字幕；ASR（自動字幕）AI 分句，送翻前拿掉 `[Music]` / `［笑聲］` / `♪` 等聲音敘述（髒話消音 `[ __ ]` 保留；人工字幕不動），譯文字幕統一比語音提前 1 秒出現；時間視窗批次；雙語 overlay；字幕大小與顏色跟隨原生設定；行動版 `m.youtube.com` 支援；`/watch` 與 `/live/<id>`（直播 / 直播存檔分享連結）路徑皆支援 |
+| YouTube 字幕翻譯 | ✅ | 自動偵測字幕即時翻譯；自動以影片原始語言的字幕為翻譯來源（依自動字幕、原音音軌、影片標題判斷，避開 YouTube 自動翻譯與配音語言的字幕）；影片原音已是目標語言（例如中文影片、目標繁中）卻沒有明確標示為目標語言的字幕時（只有簡中、只標「中文」分不出繁簡，或只剩配音語言的字幕）不翻譯，並關掉字幕；影片沒有任何字幕時不會去打開字幕按鈕；ASR（自動字幕）AI 分句，送翻前拿掉 `[Music]` / `［笑聲］` / `♪` 等聲音敘述（髒話消音 `[ __ ]` 保留；人工字幕不動），譯文字幕統一比語音提前 1 秒出現；時間視窗批次；雙語 overlay；字幕大小與顏色跟隨原生設定；行動版 `m.youtube.com` 支援；`/watch` 與 `/live/<id>`（直播 / 直播存檔分享連結）路徑皆支援 |
 | X（Twitter）影片字幕翻譯 | ✅ | X 自動產生字幕（auto-generated）的影片，開聲音播放時自動翻譯（時間軸上自動靜音播放不翻）；只翻播放位置往後約三分鐘的字幕，隨播放逐段補上，暫停 / 靜音 / 滑走即停；失敗的段落稍後自動重試（最多三次）；AI 分句後以譯文字幕軌顯示，外觀同 X 原生字幕；X 的 CC 鈕兼當譯文字幕開關；雙語跟隨顯示模式；引擎 / 模型沿用 YouTube 字幕設定；沒有字幕軌的影片不支援 |
 | Google Drive 影片字幕翻譯 | ✅ | Google Drive 影片播放頁的字幕翻譯；雙語跟隨顯示模式；工具列圖示選單有開關 |
 | SPA 支援 | ✅ | 站內導航自動偵測；動態載入內容補翻；譯文防覆蓋保護；續翻模式 |
@@ -49,7 +49,7 @@ Shinkansen 是一款瀏覽器擴充功能（Chrome / Firefox / Safari），將�
 | 自動術語擷取 | ✅ | 預翻前擷取全文專有名詞對照表；長度三級策略；術語快取 |
 | 固定術語表 | ✅ | 全域 + 網域兩層（網域可加路徑前綴限定範圍，路徑規則覆蓋整站；設定頁清單對含路徑的網域標「（路徑範圍）」）；設定頁編輯；優先覆蓋 LLM 自動術語 |
 | 翻譯快取 | ✅ | `chrome.storage.local`；SHA-1 key；v1.8.45 起一般版本變更不清快取，少數版本帶一次性清理（§9.3） |
-| 設定頁 | ✅ | 8 Tab：一般設定 / YouTube 字幕 / Gemini / 自訂模型 / 術語表 / 禁用詞清單 / 用量紀錄 / Debug；匯入匯出 |
+| 設定頁 | ✅ | 8 Tab：一般設定 / YouTube 字幕 / Gemini / 自訂模型 / 術語表 / 禁用詞清單 / 用量紀錄 / Debug；匯入匯出；跨裝置設定（§16.2） |
 | Popup 面板 | ✅ | 翻譯 / 還原；顯示模式與目標語言切換；編輯譯文；簡繁自動互轉、術語表一致化、自動翻譯與字幕翻譯開關；快取 / 費用統計；翻譯文件入口；詳見 §13 |
 | 編輯譯文 | ✅ | 翻譯完成後可直接在頁面上修改譯文；搜尋取代（個別 / 全部，取代時修正中英空格）；逐步復原；入口在工具列圖示選單（§13.1） |
 | Toast 提示 | ✅ | 進度條 + 計時器；可調透明度與位置；`toastAutoHide` 自動關閉選項 |
@@ -107,7 +107,7 @@ API key 一律走 `x-goog-api-key` request header，不放 URL query string（�
 - **`<role_definition>`**：定位為「精通英美流行文化與台灣在地文學的首席翻譯專家」，追求出版級台灣當代語感
 - **`<critical_rules>`**：禁止輸出思考過程、忠實保留不雅詞彙（不做道德審查）、專有名詞預設保留英文原文（西方人名、公司與品牌、作品原名、縮寫），三種例外須翻譯：地理位置用台灣標準譯名；以羅馬拼音書寫的華人 / 日本人 / 韓國人姓名與中日韓機構、地名還原為漢字（無法確定時保留原文）；在台灣家喻戶曉的獎項、國際組織、歷史事件、節慶、歷史人物與政治人物用通行譯名（演藝、體育、商業界當代人物仍保留原文）
 - **`<linguistic_guidelines>`**：台灣道地語感（拒絕翻譯腔）、禁用非台灣慣用譯法（指向 §3.7 禁用詞清單）、台灣通行譯名、特殊詞彙首次出現加註原文
-- **`<formatting_and_typography>`**：全形標點、破折號改寫、中英夾雜半形空格、數字與年份格式
+- **`<formatting_and_typography>`**：全形標點、破折號改寫、中英夾雜半形空格、數字格式（敘述性的小整數用中文數字；100 以上，以及百分比、金額、小數、帶度量單位的數值、日期與時刻、比分一律用阿拉伯數字）、年份格式
 
 使用者可在設定頁編輯 prompt；術語表與禁用詞清單由系統動態注入 prompt 末端。每個 prompt 欄位（網頁翻譯、術語擷取、字幕、自訂模型、文件翻譯）旁有「預設」或「已自訂」標示：標「預設」的會自動跟著新版預設更新（設定裡存著舊版預設原文的也算預設，欄位直接顯示目前的預設內容）；標「已自訂」的維持使用者的版本，不會被更新覆蓋。批次構建與段序號標記協定等內部機制見 SPEC-PRIVATE §32。
 
@@ -171,7 +171,7 @@ client 端不做預防性節流，配額由 API 端 429 回應把關：
 
 **設定**：`settings.targetLanguage`，工具列圖示選單（popup）的「翻譯成」選單切換，改了立刻生效。
 
-**預設值推導**（依 `navigator.language`）：
+**預設值推導**（沒在選單選過語言時，依 `navigator.language`；翻譯、譯文的 `lang` 標記、簡繁自動互轉、字幕與提示訊息都用同一個結果）：
 
 | navigator.language | 推導 target |
 |---|---|
@@ -204,7 +204,7 @@ client 端不做預防性節流，配額由 API 端 429 回應把關：
 把目前（已就地翻譯）的整頁送進使用者自己的 Instapaper 帳號。選用功能，**預設關**。
 
 - **引擎**：Instapaper Full API（OAuth 1.0a + xAuth）——走 Full API 是為了把抽好的乾淨譯文正文直接送出，存進去的是譯文版文章（Simple API 只吃網址會讓 Instapaper 重抓未翻譯的原文）
-- **連結**：options 頁填 Instapaper email + 密碼一次換取 OAuth token；只存 token（`storage.local`，不跨裝置同步、不在匯出範圍），密碼用完即丟
+- **連結**：options 頁填 Instapaper email + 密碼一次換取 OAuth token；token 存 `storage.local`（不跨裝置同步、不在匯出範圍）；已連結的帳號 email 存 `storage.sync`（`instapaperUsername`，供設定頁顯示連結狀態）；密碼用完即丟
 - **正文擷取**：vendored Readability 抽正文，標題取譯文標題；細節見 SPEC-PRIVATE §32
 - **文章摘要**（`instapaperSummaryEnabled`，預設開）：送出時一併生成翻譯目標語言的文章摘要上傳（固定走 Gemini Flash Lite，與主翻譯引擎無關）；沒 Gemini key / 摘要失敗則靜默略過、書籤照常送
 - **兩條觸發路徑**：popup「送到 Instapaper」按鈕（啟用且已連結才顯示）；快速鍵 Alt+I
@@ -248,6 +248,8 @@ target 為中文變體時，偵測為**相反變體**的段落不送 LLM，改�
 
 已知限制（`dual`）：段落只是某個區塊的一部分直接文字、區塊內另有其他段落時（例如多段留言的第一段），該段仍以譯文原地取代。整個區塊就是一段混合文字（文字夾 emoji 圖、粗體、換行）時照常雙語對照。
 
+**內嵌框架（iframe）**：整頁翻譯與還原會一併作用在頁面內的 iframe（嵌入圖表、內嵌閱讀器等），包含由網頁程式產生內容的 iframe（`srcdoc`、`blob:`、`about:blank`）。寬不足 200px 或高不足 100px、或隱藏中的 iframe 不啟用，之後變大或顯示出來會自動啟用；頁面已翻譯時接著翻譯。嵌入式影片播放器與整份可編輯的文字編輯器 iframe 不翻。以圖片或 canvas 繪製內容的閱讀器不支援。所有觸發入口（瀏覽器層快速鍵、自訂快速鍵、工具列圖示選單、懸浮按鈕、多指手勢）都同時作用在頂層與 iframe；工具列圖示的紅點在任一 frame 顯示譯文時亮著，全部還原後才熄；沒有文字的 iframe 靜默略過，不另跳提示；延續翻譯（sticky）是整個分頁的狀態，iframe 自己重新載入不會清掉；工具列圖示選單顯示的狀態以頂層為準。細節見 SPEC-PRIVATE §32.bf。
+
 **視覺標記**（`translationMarkStyle`，dual 模式譯文標記）：
 
 - `tint`（預設）—— 淡黃底色
@@ -259,21 +261,29 @@ target 為中文變體時，偵測為**相反變體**的段落不送 LLM，改�
 
 **字幕跟隨顯示模式**：YouTube、Google Drive 與 X 影片字幕的雙語與否由 `displayMode === 'dual'` 決定（單一資料源，無獨立設定），播放中切換即時生效。字幕雙語走獨立 overlay 呈現，與整頁 dual 的 wrapper 機制無關。
 
+**Google Drive 關閉字幕翻譯**：字幕翻譯啟動時會關掉播放器原生字幕、改顯示譯文；從工具列圖示選單或設定關閉字幕翻譯時，譯文收起並請播放器把原生字幕重新載入（字幕翻譯還沒啟動過則不動播放器）。
+
 **YouTube 字幕大小**（`ytSubtitle.captionScale`，%，預設 100 = 跟隨原生）：全平台統一旋鈕，涵蓋 overlay、視窗內原生字幕、iPhone／iPad 原生全螢幕三條渲染路徑。設定位於 popup，僅 YouTube 影片頁顯示，即時生效。
 
 **YouTube 字幕顏色**：overlay 文字與背景顏色跟隨使用者在 YouTube 播放器「字幕樣式」設定的字型／背景顏色（含透明度），不硬編。
 
 **YouTube 廣告期間不顯示譯文字幕**：廣告播放時字幕 overlay 清空，廣告結束後自動恢復。
 
-**播放器選單開著時不動 CC**：字幕翻譯啟動或重載字幕時需要程式化切換播放器的 CC 按鈕，若此時播放器的齒輪設定選單／右鍵選單等 popup 正開著，會先等使用者關掉選單再切換（每 0.5 秒檢查一次，最多等 60 秒後照常進行），避免使用者正在選畫質或播放速度時選單被關掉。細節見 SPEC-PRIVATE §32.ag。
+**YouTube 翻譯失敗時退回原文字幕**：自動產生字幕與雙語模式下，原文字幕平常由譯文字幕取代。目前播放段落的翻譯整段失敗（例如 API Key 失效、配額用完、離線），或送出超過 8 秒仍沒有任何譯文時，改顯示 YouTube 原本的字幕；之後譯文到了再換回譯文字幕。
+
+**字幕翻譯的失敗處理**（YouTube、X、Google Drive 共用）：一批字幕送出後 120 秒仍沒有結果，視為該批失敗，稍後重試。YouTube 一個時間段的第一批若遇到重送也不會成功的錯誤（尚未填 API Key、API Key 無效或沒有權限、今日配額用完、自訂模型沒填網址），同一時間段的其餘批次不再送出
+
+**Gemini 第一批遲遲沒有回應**（網頁翻譯與 YouTube 字幕）：第一批以逐段顯示的方式送出，其餘批次同時送出。第一批送出後 8 秒仍沒有任何一段譯文（會先思考再輸出的模型為 20 秒），或開始顯示後 20 秒沒有新進度，中斷該請求並改以一般方式重送這一批
+
+**播放器選單開著時不動 CC**：字幕翻譯啟動或重載字幕時需要程式化切換播放器的 CC 按鈕，若此時播放器的齒輪設定選單／右鍵選單，或影片下方的「儲存」「⋯」等選單正開著，會先等使用者關掉選單再切換（每 0.5 秒檢查一次，最多等 60 秒後照常進行），避免使用者正在選畫質、播放速度或播放清單時選單被關掉。細節見 SPEC-PRIVATE §32.ag。
 
 **模式切換時機**：已翻譯狀態下切換顯示模式會顯示提示 toast，要求按快速鍵重新翻譯以套用；當前頁面不動（避免半翻半改）。
 
-**SPA 防護**：譯文被站點 framework 覆蓋 / 拔除時自動偵測並修復（Content Guard），不重複呼叫 LLM。注入規則、防護判準、與姊妹擴充 JRead 的互讓機制等細節見 SPEC-PRIVATE §32。
+**SPA 防護**：譯文被站點 framework 覆蓋 / 拔除時自動偵測並修復（Content Guard），不重複呼叫 LLM。頁面只是更新自己的圖片（載入後補寬高、換延遲載入的圖、插入載入中佔位）不算覆蓋，不會重建圖片。注入規則、防護判準、與姊妹擴充 JRead 的互讓機制等細節見 SPEC-PRIVATE §32。
 
 ### 4.2 替換策略
 
-single 模式譯文**一律注入回原 element**（不做 sibling overlay——下游 reader / scraper 擷取才乾淨）。行內元素（連結 / 粗斜體 / 行內 code 等）與媒體（圖片 / 影片 / SVG）以佔位符序列化協定在譯文中完整保留；含媒體的段落走「保留媒體 + 替換文字」路徑；不含文字、只包著媒體或字型圖示的行內外框連同外框原樣保留，圖示尺寸與位置不變。行內 SVG 內的無障礙文字（`<title>` / `<desc>`）不送翻、不改寫。段落內的表單控制項（勾選框等）、`<style>`、只有符號的連結（腳註回跳「↩」、滑鼠移上去才顯示的標題錨點「¶」）與只給螢幕報讀器讀的隱藏文字整顆原樣保留、不送翻，勾選框仍可勾、隱藏的字不會變成看得見的字；有實質文字的報讀器文字照常翻譯。首字母被元素切開的首字放大段落（`<span>T</span>hey…`，首字外層再包粗體等外框也一樣）整個單字送翻，譯文第一個字沿用首字樣式，不殘留原文字母。序列化 / 反序列化協定與注入演算法見 SPEC-PRIVATE §32。
+single 模式譯文**一律注入回原 element**（不做 sibling overlay——下游 reader / scraper 擷取才乾淨）。行內元素（連結 / 粗斜體 / 行內 code 等）與媒體（圖片 / 影片 / SVG）以佔位符序列化協定在譯文中完整保留；含媒體的段落走「保留媒體 + 替換文字」路徑；圖片夾在文字中間時（文字 → 圖 → 文字）留在原本的位置，不會被集中到段落前後；不含文字、只包著媒體或字型圖示的行內外框連同外框原樣保留，圖示尺寸與位置不變。行內 SVG 內的無障礙文字（`<title>` / `<desc>`）不送翻、不改寫。段落內的表單控制項（勾選框等）、`<style>`、只有符號的連結（腳註回跳「↩」、滑鼠移上去才顯示的標題錨點「¶」）與只給螢幕報讀器讀的隱藏文字整顆原樣保留、不送翻，勾選框仍可勾、隱藏的字不會變成看得見的字；有實質文字的報讀器文字照常翻譯。首字母被元素切開的首字放大段落（`<span>T</span>hey…`，首字外層再包粗體等外框也一樣）整個單字送翻，譯文第一個字沿用首字樣式，不殘留原文字母。序列化 / 反序列化協定與注入演算法見 SPEC-PRIVATE §32。
 
 ### 4.3 還原機制
 
@@ -320,7 +330,7 @@ shinkansen/
 ├── content-x.js              # X（Twitter）影片 ASR 字幕翻譯（原生 text track 顯示）
 ├── content-touch.js          # iOS 多指 tap 手勢（三指 / 四指；IS_IOS_BUILD gate，桌面 build 為 no-op）
 ├── content.js                # 主協調層（translatePage、Debug API、初始化）
-├── content-shortcuts.js      # 自訂快速鍵 keydown capture 比對 → 本地 dispatch（§10.1）
+├── content-shortcuts.js      # 自訂快速鍵 keydown capture 比對 → 全 frame 廣播（§10.1）
 ├── content-hover.js          # 懸停翻譯：修飾鍵 + 游標停留只翻該段（§10.2.5）
 ├── content-floating-icon.js  # 懸浮按鈕
 ├── content.css
@@ -384,6 +394,7 @@ shinkansen/
 │   ├── epub-scan.js          # 譯後一致性掃描（§17.10）
 │   ├── epub-writer.js        # 譯本 EPUB 重建（§17.10）
 │   ├── epub-session-db.js    # 書籍式文件翻譯工作階段存檔（IndexedDB）
+│   ├── doc-kinds.js          # 文件種類單一表（副檔名 / MIME / 偵測 / 標籤由此導出）
 │   ├── doc-file-engine.js    # TXT / Markdown / HTML 解析與譯文檔重建 + 術語表 CSV 解析（§17.11）
 │   ├── block-output.js       # block 譯文輸出優先鏈（editedHtml → 佔位符反序列化 → 純文字）單一資料源
 │   ├── docx-engine.js        # Word（.docx）解析與譯本 docx 重建（§17.13）
@@ -400,7 +411,7 @@ shinkansen/
 └── icons/
 ```
 
-（部分次要檔案從略；以 repo 現況為準。content script 除上列 `content-*.js` 外，manifest 另共載 `lib/` 的 `distribution-cs.js` / `i18n-content.js` / `shortcut-utils.js` / `format-currency.js` / `domain-utils.js` / `edit-link-repair.js` / `readability.js`，完整載入順序以 `manifest.json` 為準。）
+（部分次要檔案從略；以 repo 現況為準。content script 除上列 `content-*.js` 外，manifest 另共載 `lib/` 的 `distribution-cs.js` / `i18n-content.js` / `shortcut-utils.js` / `format-currency.js` / `domain-utils.js` / `edit-link-repair.js` / `edit-find-replace.js` / `readability.js`，完整載入順序以 `manifest.json` 為準。）
 
 ---
 
@@ -495,7 +506,7 @@ shinkansen/
   "translationMarkStyle": "tint",
   "dualAccentColor": "auto",
   "translatePresets": [
-    { "slot": 1, "engine": "gemini", "model": "gemini-3.8-flash", "label": "Flash" },
+    { "slot": 1, "engine": "gemini", "model": "gemini-helium", "label": "Helium" },
     { "slot": 2, "engine": "gemini", "model": "gemini-3.1-flash-lite", "label": "Flash Lite" },
     { "slot": 3, "engine": "google", "model": null, "label": "Google MT" }
   ],
@@ -539,7 +550,7 @@ shinkansen/
 - manifest `commands` 預設快速鍵由 Chrome 原生管理不存設定；三組 preset 的**自訂**鍵位存 `customShortcuts`（in-page recorder，§10.1）
 - `maxTranslateUnits`：單頁翻譯段落數上限，超過截斷（0 = 不限制）
 - **Legacy key sweep**：已移除的設定欄位一次性從 sync 刪除，避免長期佔 quota
-- **不在 `DEFAULT_SETTINGS` 內、未寫入時走隱含預設的 key**：`toastPosition`（預設 `bottom-right`，§11.1）、`translateDoc.epubAutoFixSpacing`（預設開）/ `translateDoc.consistencyScan`（預設開）/ `translateDoc.epubParagraphSpacing`（預設關），後三者見 §17.10
+- **不在 `DEFAULT_SETTINGS` 內、未寫入時走隱含預設的 key**：`toastPosition`（預設 `bottom-right`，§11.1）、`translateDoc.epubAutoFixSpacing`（預設開）/ `translateDoc.consistencyScan`（預設開）/ `translateDoc.epubParagraphSpacing`（預設關），後三者見 §17.10；`instapaperUsername`（連結 Instapaper 時才寫入，§3.11）
 
 ### 8.2 `chrome.storage.local`（本地，10MB 上限）
 
@@ -551,7 +562,7 @@ shinkansen/
 - **跨裝置用量**：`usageSyncConfig`（伺服器網址、token、是否上傳網址標題）、`usageSyncDevice`（裝置 id 與名稱）、`usageSyncStatus`（上次上傳時間與錯誤）——不跨裝置同步、不在匯出範圍（§16.1）。`settingsSyncBackup`：上次套用伺服器設定前的備份（§16.2）
 - **機密**：`apiKey`（Gemini）、`customProviderApiKey`（自訂 Provider）、`customProviderHeaders`（自訂 Provider 的額外 request headers）、`instapaperToken` / `instapaperTokenSecret`（Instapaper OAuth）——不跨裝置同步、不在匯出範圍
 - **大項設定**：`fixedGlossary`（固定術語表）、`forbiddenTerms`（禁用詞清單）——sync 每個 key 上限 8,192 bytes，術語表百餘條即超限；改存 local 後不跨裝置同步，匯出 / 匯入 JSON 仍包含。舊版寫在 sync 的值於下次讀取設定時自動搬到 local 並從 sync 移除（`lib/storage.js` `LOCAL_SETTINGS_KEYS`）
-- **通知狀態**：`welcomeNotice`（升級歡迎橫幅）、`updateAvailable`（`lib/update-check.js` 寫入的新版資訊）
+- **通知狀態**：`welcomeNotice`（升級歡迎橫幅）、`updateAvailable`（`lib/update-check.js` 寫入的新版資訊）、`updateCheckLastAt`（上次檢查更新的時間）
 - **其他**：`exchangeRate`（匯率 cache）、`translateDocPresetSlot`（文件翻譯頁上次選的 preset）、`hostSettingsConsumedSeq`（Safari host app 設定交接序號）、`yt_debug_log` / `anomaly_log`（持久 log ring，§12）
 
 ### 8.3 同步策略
@@ -559,6 +570,9 @@ shinkansen/
 - `chrome.storage.sync` 由瀏覽器在同一帳號的同一種瀏覽器之間同步設定（不含 API Key，也不含固定術語表 / 禁用詞清單——兩者存 local，§8.2）。Safari 有這個 API 但不會跨裝置同步，等同存在本機
 - 翻譯快取與術語表快取只存 local，不同步
 - 設定頁提供匯出/匯入 JSON（API Key 與自訂模型的自訂 request headers 不含在匯出範圍，匯入檔若帶了也不採用），匯入時 `sanitizeImport()` 驗證所有欄位；設定子物件（`geminiConfig` / `pricing` / `domainRules` / `glossary` / `ytSubtitle` / `partialMode` / `customProvider` / `translateDoc`）以「現值 ← 匯入值」逐欄合併，匯入檔沒列到的欄位維持原值（陣列與表格型設定如 `translatePresets`、術語表、禁用詞、自訂快速鍵仍整份取代）；匯入檔把自訂模型 `customProvider.baseUrl` 換到不同 origin（scheme + host + port）時，先跳確認框顯示新舊端點網址，取消則整份匯入不寫入，繼續則既有的自訂模型 API Key 與自訂 request headers 會被清除並提示使用者重新輸入（只改 path 視為同一服務、不跳確認、金鑰保留），避免匯入檔把金鑰或網頁內容導到別的主機
+- 設定頁自動儲存只寫入有變動的項目（沒改過的項目不會被寫回，也不會只因為開過設定頁就被寫入預設值）；改完立刻關閉分頁，變更照樣寫入。某一項超過同步空間的單項上限（8,192 bytes，例如網域規則清單列得很長）時，其他項目照常儲存，提示條指名是哪個分頁的哪個欄位沒存進去，縮短後自動再存
+- **長 Prompt 分段儲存**：翻譯 Prompt、術語表 Prompt、字幕 Prompt、自訂模型 Prompt、文件翻譯 Prompt 不受單項上限限制——跟同一項的其他設定加起來超過上限時，Prompt 自動分成數段存進同步空間，照樣跨裝置同步，設定頁、匯出檔與實際翻譯拿到的都是完整內容；縮短後恢復成一般儲存。仍受同步空間總容量（約 100KB，所有設定合計）限制。另一台裝置若還是舊版，讀到分段儲存的 Prompt 會改用預設 Prompt，更新後即恢復
+- 匯入設定檔寫入中途失敗（例如匯入檔裡某一項超過單項上限）會整份退回匯入前的樣子，包含原本的自訂模型 API Key 與術語表
 - 「回復預設設定」保留 Gemini API Key；自訂模型端點會回到預設主機，原端點若在別的主機，自訂模型 API Key 與自訂 request headers 一併清除並提示（原本就在預設主機則保留）
 
 ---
@@ -581,11 +595,11 @@ shinkansen/
 - popup / options「清除快取」：清全部翻譯與術語表快取
 - 版本變更**不**清快取（v1.8.45 起，避免每次更新讓使用者掉快取）
 - options「清除所有文件翻譯記憶」：只清文件翻譯分區
-- 特定版本會帶一次性 migration 清理受影響的快取分區（CHANGELOG 標注），每個 migration 只跑一次、之後的更新不再清。最近兩次：v2.6.9 清文件翻譯分區；v2.7.0 清網頁翻譯與影片字幕分區（文件翻譯分區與術語表快取不動）
+- 特定版本會帶一次性 migration 清理受影響的快取分區（CHANGELOG 標注），每個 migration 只跑一次、之後的更新不再清。最近三次：v2.6.9 清文件翻譯分區；v2.7.0 清網頁翻譯與影片字幕分區（文件翻譯分區與術語表快取不動）；v2.8.11 清 Google 翻譯的快取（先前部分失敗時原文可能被當成譯文存入；AI 翻譯、文件翻譯與術語表快取不動，重翻不產生費用）
 
 ### 9.4 統計
 
-`cache.stats()` 回傳 `{ count, bytes, glossaryCount, glossaryBytes }`。bytes 為 key + value 字元長度粗估。
+`cache.stats()` 回傳 `{ count, bytes, glossaryCount, glossaryBytes }`。bytes 在支援的瀏覽器取 storage 實際佔用量，其餘瀏覽器為 key + value 字元長度粗估。
 
 ---
 
@@ -596,13 +610,13 @@ shinkansen/
 | 快速鍵 | command id | slot | 預設 engine / model |
 |---|---|---|---|
 | Alt+S（Opt+S） | `translate-preset-0` | 2 | Gemini Flash Lite（主要預設） |
-| Alt+A（Opt+A） | `translate-preset-1` | 1 | Gemini 3.8 Flash（次要預設，多指長按亦走此組） |
+| Alt+A（Opt+A） | `translate-preset-1` | 1 | Gemini Helium（次要預設，多指長按亦走此組） |
 | Alt+D（Opt+D） | `translate-preset-3` | 3 | Google MT |
 | Alt+I（Opt+I） | `send-to-instapaper` | — | 送到 Instapaper（§3.11） |
 
 行為：閒置按 → 啟動對應 preset 翻譯；翻譯中按 → 立即取消還原；已翻譯按任一 → 還原原文。
 
-目標分頁：上表五個 manifest 快速鍵作用在有鍵盤焦點的分頁。開著多個視窗時（含 Safari 全螢幕左右分割），以各視窗前景分頁的頁面焦點判定，恰好一個有焦點才改用它；焦點在網址列、判不出、或頁面沒有 Shinkansen 內容腳本（新分頁、瀏覽器內建頁）時，退回瀏覽器回報的目前視窗。實作見 SPEC-PRIVATE §10。
+目標分頁：上表四個 manifest 快速鍵作用在有鍵盤焦點的分頁。開著多個視窗時（含 Safari 全螢幕左右分割），以各視窗前景分頁的頁面焦點判定，恰好一個有焦點才改用它；焦點在網址列、判不出、或頁面沒有 Shinkansen 內容腳本（新分頁、瀏覽器內建頁）時，退回瀏覽器回報的目前視窗。實作見 SPEC-PRIVATE §10。
 
 ### 10.1 自訂快速鍵（in-page recorder）
 
@@ -628,7 +642,7 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 
 - 首次安裝（`onInstalled` reason=install）自動開啟設定頁；更新不開
 - 設定頁「Gemini API Key」欄位下方直達 [aistudio.google.com/api-keys](https://aistudio.google.com/api-keys)（登入後即金鑰頁，附「Create API key → Create key → 複製貼上」三步提示），另附詳細教學連結
-- 貼上看起來完整的金鑰（`AIza` 開頭、30 字元以上）自動測試一次，不必另按「測試」；設定自動儲存
+- 貼上看起來完整的金鑰（`AIza` 開頭、後面接 30 個以上字元）自動測試一次，不必另按「測試」；設定自動儲存
 - Popup 未設 API Key 時狀態列可點，直接開設定頁
 
 **iOS／iPadOS（host app）**
@@ -651,7 +665,7 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 
 | 狀態 | 主訊息 | 進度條 | 自動消失 |
 |------|--------|--------|----------|
-| loading | `翻譯中… N / Total` + 計時器 | 藍色 | 否 |
+| loading | `翻譯中⋯ N / Total` + 計時器 | 藍色 | 否 |
 | success | `翻譯完成（N 段）` + token/費用/命中率 | 綠色 100% | 是（`toastAutoHide` 開啟時 5 秒；帶動作按鈕時不自動關） |
 | error | `翻譯失敗：<msg>` | 紅色 100% | 主要失敗訊息不自動關；次要錯誤 3-8 秒自動關 |
 | restore | `已還原原文` | 綠色 100% | 2 秒 |
@@ -672,7 +686,7 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 
 `lib/logger.js` 提供結構化 Log，記錄 API 呼叫的時間、模型、參數、耗時、token、錯誤等。
 
-- **記憶體 buffer**：最近 1000 筆環形，SW 重啟即丟失。設定頁「Debug」分頁可瀏覽（分類 / 等級篩選、搜尋、匯出 JSON）
+- **記憶體 buffer**：最近 1000 筆環形，SW 重啟即丟失。設定頁「Debug」分頁可瀏覽（分類 / 等級篩選、搜尋、匯出 JSON）；分頁開著時背景重啟，重啟後的紀錄會接著顯示
 - **持久化 buffer**：最近 100 筆環形存 `chrome.storage.local`，跨 SW 重啟仍在（`youtube` / `api` / `translate` 三類）；另有低頻異常事件 ring 30 筆
 - **「清除」按鈕**：兩層 buffer 都清
 - **DevTools Console**：設定頁可選啟用同步輸出
@@ -686,7 +700,9 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 
 - Header：icon 圖檔 + 名稱「Shinkansen」+ 版本號（動態讀取，連結至更新紀錄頁）+ 更新提示 dot
 - 升級歡迎 banner 與更新提示 banner（minor/major 進版觸發）
-- 主按鈕：「翻譯本頁」/「顯示原文」+「送到 Instapaper」按鈕（啟用時，§3.11）
+- iOS／iPadOS 版上架提示 banner（點擊前往 App Store，按 × 後不再顯示；iOS 版不顯示）
+- 主按鈕：「翻譯本頁」/「顯示原文」
+- 次要按鈕列：「編輯譯文」與「送到 Instapaper」（啟用時，§3.11）同排；只有一顆時撐滿整排
 - 顯示模式 segmented control（單語覆蓋 / 雙語對照，§4.1）
 - 「翻譯成」目標語言 picker（§3.9）
 - 編輯譯文按鈕（頁面有譯文時顯示，含只被簡繁自動轉換 / 懸停翻譯處理過的頁面）：進入編輯模式後頁面浮動工具列提供「搜尋取代」/「復原」/「完成」；編輯中貼上降為純文字；連結邊界打字自動補回連結內（`lib/edit-link-repair.js`，與 EPUB 預覽編輯共用）
@@ -706,7 +722,7 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 - 三個字幕 toggle 都只影響當前分頁、不改設定，選單開啟時顯示的也是當前分頁的實際狀態（分頁尚未啟動且未手動切換過時顯示設定值）；預設是否自動翻譯字幕由設定頁的 `ytSubtitle.autoTranslate` 決定（三站共用）
 - 快取統計 + 清除快取按鈕
 - 累計費用 / token 顯示 +「清除」按鈕（只重設顯示基準點，不刪用量紀錄）
-- 狀態列（未設 Gemini API Key 且有 preset 用 Gemini 時顯示提示，該列可點，點了直接開設定頁）
+- 狀態列：沒有訊息時不顯示，有進度、結果或錯誤訊息才出現（未設 Gemini API Key 且有 preset 用 Gemini 時顯示提示，該列可點，點了直接開設定頁）
 - Footer：設定按鈕 +「翻譯文件」按鈕（§17）+ 快速鍵提示（動態讀取）
 
 ### 13.2 版本顯示
@@ -752,7 +768,7 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 使用者在用量分頁填入自己架設的伺服器網址、token 與裝置名稱後，這台裝置的用量會上傳到該伺服器，並可在同一頁查看所有裝置的合併結果。伺服器與公開 API 規格在 [Shinkansen-Usage](https://github.com/jimmysu0309/Shinkansen-Usage)，任何照規格實作的伺服器都能連。
 
 - **沒連結就沒有任何連線**，用量分頁與沒有此功能時相同
-- **上傳內容**：時間、引擎、模型、用途、網域、token 數、估算費用、段落數。「同時上傳完整網址與標題」預設關閉。API Key、原文、譯文不上傳
+- **上傳內容**：時間、引擎、模型、用途、網域、token 數、估算費用、段落數、字元數、快取命中數、耗時。「同時上傳完整網址與標題」預設關閉。API Key、原文、譯文不上傳
 - **時機**：有新紀錄後約 1 分鐘在背景上傳；失敗保留在本機，間隔 5 分鐘起逐次加長（最長 6 小時）重試；打開用量分頁或按「立即上傳」會馬上送。第一次連結時既有紀錄全部上傳
 - **裝置篩選**：全部裝置（預設）/ 個別裝置，彙總、折線圖、明細與 CSV 匯出（多一欄裝置）都跟著變。伺服器不支援查詢時不顯示篩選，只上傳
 - **連不上伺服器**：畫面只顯示這台裝置並明確提示；CSV 匯出直接報錯，不輸出缺漏的檔案
@@ -792,7 +808,7 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 
 - 達硬上限：顯示「檔案超過支援上限，請先拆分後再上傳」+ 阻擋上傳
 - 硬上限只擋解析階段吃不消的極端檔；長文件的翻譯成本由 §17.2.1「翻譯頁數範圍」控制
-- **已知不支援場景**（上傳時偵測 + 標示）：純掃描 PDF（需 OCR，終止）、加密 PDF（終止）、字型映射不完整（警告 + 允許繼續）、局部旋轉 / 直排文字（該部分維持原文不翻譯）、內容整頁旋轉且未設頁面 Rotate 屬性（報「文字整頁旋轉，目前不支援」終止，不誤判為掃描檔）、RTL 文字（按 LTR 處理）
+- **已知不支援場景**（上傳時偵測 + 標示）：純掃描 PDF（需 OCR，終止；判定依全份可抽出的文字量：一般文字少於 50 字、以中日韓文字為主的內容少於 15 字才視為掃描檔——中日韓文字一個字的資訊量較高，單頁短文件不誤判）、加密 PDF（終止）、字型映射不完整（警告 + 允許繼續）、局部旋轉 / 直排文字（該部分維持原文不翻譯）、內容整頁旋轉且未設頁面 Rotate 屬性（報「文字整頁旋轉，目前不支援」終止，不誤判為掃描檔）、RTL 文字（按 LTR 處理）
 
 ### 17.2.1 翻譯頁數範圍（PDF）
 
@@ -829,6 +845,7 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 - 左欄：原檔 render 成 canvas；右欄：**譯文 PDF bytes 同樣 render 成 canvas**——所見即所得，畫面即下載檔內容
 - 雙向 scroll sync 以「頁 + 頁內比例」同步；zoom 25%-200%；「同步捲動」可關
 - 開檔縮放：預設 100%；視窗直立（高大於寬，例如 iPad 直立）且 100% 時兩欄放不下，開檔自動縮到頁面剛好塞滿欄寬。橫放與一般電腦視窗不自動縮。使用者手動按過「−／＋」後，同一個分頁之後開的文件都沿用使用者的縮放
+- 頁面圖像的解析度隨縮放調整：縮放低於約 67% 時降低解析度以節省記憶體（保留 1.5 倍餘裕，雙指放大到 1.5 倍內仍清楚），縮放變動後視需要重新繪製
 - Lazy render：離開視窗的頁釋放記憶體（大檔案兩欄全 render 記憶體峰值過高，必須惰性）
 - 「翻譯紀錄」modal：翻譯摘要、失敗段落清單與「重試失敗段落」按鈕、版面 debug 檢視入口
 
@@ -841,7 +858,7 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 
 ### 17.8 譯文 PDF 下載
 
-原頁嵌為底層（向量 / 點陣 / 文字原樣保留），可翻譯段落以白底遮罩蓋住原文位置後寫入譯文；不可翻譯與失敗段落露出底層原文；原 PDF 的連結 annotation 重建。中文字型內嵌 Noto Sans TC（TTF，subset 後每檔約 100-300KB，授權標示於 `lib/vendor/fonts/`）。目標語言為簡體中文 / 日文 / 韓文時，譯文 PDF 改用對應的 Noto Sans SC / JP / KR：安裝包不內建，**只在第一次翻譯該語言的 PDF 時**從專案的 GitHub Pages 下載（Regular + Bold 約 10–21 MB（簡中最大），SHA-256 驗證後存瀏覽器快取，之後離線可用）；下載失敗退回內建 TC 並提示，翻譯不中斷。其他目標語言與網頁 / EPUB / 字幕翻譯不會觸發下載。譯文自動換行與 fit-to-box 縮排；塞不下的段落末行補「…」且不畫到段落框外；頁面旋轉（/Rotate）或裁切（CropBox）的頁譯文座標一律正確，即使連結 / 底色資訊抽取失敗也只少連結與底色不錯位；閱讀器內重試 / 下載沿用解析階段已開的 PDF，不重新解析整份文件。排版細節見 SPEC-PRIVATE §32。
+原頁嵌為底層（向量 / 點陣 / 文字原樣保留），可翻譯段落以白底遮罩蓋住原文位置後寫入譯文；不可翻譯與失敗段落露出底層原文；原 PDF 的連結 annotation 重建——外部網址連結跟著譯文裡對應的文字走，文件內部連結（目錄跳頁、註腳、交互參照）保留在原位置並指向譯文 PDF 的同一頁。翻譯失敗的段落可在翻譯紀錄裡一次重試，所有失敗段落併成同一批送出、與首次翻譯走同一套流程。中文字型內嵌 Noto Sans TC（TTF，subset 後每檔約 100-300KB，授權標示於 `lib/vendor/fonts/`）。目標語言為簡體中文 / 日文 / 韓文時，譯文 PDF 改用對應的 Noto Sans SC / JP / KR：安裝包不內建，**只在第一次翻譯該語言的 PDF 時**從專案的 GitHub Pages 下載（Regular + Bold 約 10–21 MB（簡中最大），SHA-256 驗證後存瀏覽器快取，之後離線可用）；下載失敗退回內建 TC 並提示，翻譯不中斷。其他目標語言與網頁 / EPUB / 字幕翻譯不會觸發下載。譯文自動換行與 fit-to-box 縮排；塞不下的段落末行補「…」且不畫到段落框外；頁面旋轉（/Rotate）或裁切（CropBox）的頁譯文座標一律正確，即使連結 / 底色資訊抽取失敗也只少連結與底色不錯位；閱讀器內重試 / 下載沿用解析階段已開的 PDF，不重新解析整份文件。排版細節見 SPEC-PRIVATE §32。
 
 **存檔方式**：文件翻譯頁與設定頁的所有下載（譯文 PDF / EPUB / Word / 文字檔 / 字幕、術語表與進度匯出、設定匯出、用量 CSV、log 匯出）共用同一個存檔入口（`lib/download.js`）。一般瀏覽器直接下載；iPad（iOS 版）改開系統分享面板，選「儲存到檔案」存檔——iOS Safari 從擴充功能頁直接下載會失敗。檔案產生較久時，頁面底部會出現「儲存檔案」按鈕，點一下再開分享面板。
 
@@ -858,7 +875,8 @@ iOS Safari 背景 event page 掛起的續命處理（長批次翻譯期間保持
 - **翻譯單位**（EPUB / HTML）：段落、標題、清單項、表格儲存格等區塊為單位；容器自己的直接文字（例 `<li>Chapter one<ol>…</ol></li>` 的「Chapter one」、轉檔書 `<div>正文<h2>標題</h2>正文</div>` 的正文、`<body>` 直接文字）同樣是翻譯單位，譯文寫回原位置。日文 `<ruby>` 的讀音假名（`<rt>` / `<rp>`）不進送翻原文與術語表抽取，雙語輸出的原文段仍保留完整 ruby
 - **預覽編輯**：已翻段落可直接點擊編輯（`contenteditable`，貼上降為純文字、連結邊界打字自動補回連結內）；「顯示原文對照」toggle；全書預覽；搜尋取代（命中標示與上下一筆導覽、個別或全部取代、「復原」逐步還原；只動譯文文字、保留 inline 標記；規則見 §13.1 搜尋取代）
 - **譯文空格自動校正**（`translateDoc.epubAutoFixSpacing`，預設開）：中文譯文的 CJK↔拉丁間距自動補齊、全形標點旁多餘空格自動移除
-- **工作階段存檔**：翻譯進度（含手動編輯）、全書術語表、本書禁用詞、額外翻譯指令、累計費用整包存本機 IndexedDB，翻譯途中逐批落地（中途關頁 / reload 不掉本輪已完成段落與費用）；重開同檔自動還原；不受「清除翻譯記憶」影響。支援匯出 / 匯入 `-session.json`（跨書匯入拒絕）
+- **工作階段存檔**：翻譯進度（含手動編輯）、全書術語表、本書禁用詞、額外翻譯指令、累計費用整包存本機 IndexedDB，翻譯途中逐批落地（中途關頁 / reload 不掉本輪已完成段落與費用）；重開同檔自動還原；不受「清除翻譯記憶」影響。支援匯出 / 匯入 `-session.json`（跨書匯入拒絕）。**自動過期**：超過 90 天沒有開啟（上傳同一檔案載回進度）也沒有新進度寫入的工作階段，下次開啟文件翻譯頁時自動刪除，不另外提示；翻譯記憶不受影響。這項規則上線前就存在的工作階段從上線後第一次開啟文件翻譯頁起算 90 天，不會在升級當下被刪
+- **目錄翻譯**：譯本的目錄（EPUB 3 的 nav 文件與 EPUB 2 / 相容用的 NCX）一併翻譯。目錄項目與內文段落原文相同時直接沿用內文的譯文（含手動編輯過的版本），保證目錄與內文標題一致；內文對不到的項目才另外送翻，並把內文標題的譯法帶給模型參考。指向未翻譯章節的項目維持原文；頁碼清單與書名不動
 - **放棄本書翻譯**：紅字按鈕，confirm 後清掉這本書全部工作進度與快取，回到選檔畫面
 - **全書術語表**：分輪掃描全書抽取譯名對照（上限 500 條），跨章節譯名一致；可手動編輯、逐條「對照一次」選項；匯入支援 JSON（含選項 flag）與 CSV（兩欄「原文,譯名」，容許 BOM / CRLF / 引號跳脫 / 表頭列；非 CSV 副檔名但 JSON parse 失敗時自動退回 CSV 解析），匯入走合併 / 覆蓋 dialog 與上限保護
 - **本書禁用詞 / 額外翻譯指令**：per-document 補充規則，隨工作階段保存

@@ -35,6 +35,7 @@
   // v1.8.14: Guard sweep 改用 IntersectionObserver 維護「viewport 附近」的子集,
   // sweep 只走子集而非整份 STATE.translatedHTML。長文(Wikipedia 千段)從每秒
   // 1000 次字串相等比對 + 部分 rect 算降到通常 < 30 個 entry 的子集。
+  // （只有 innerHTML 軌的 sweep 讀這個子集，見 initGuardIntersectionObserver 註解）
   let guardIntersectionObserver = null;
   let guardVisibleSet = null; // Set<Element>,IO callback 維護
 
@@ -47,66 +48,18 @@
       STATE.translating = false;
       STATE.abortController = null;
     }
-    // v2.0.78（批次 3 B2）：編輯中發生 SPA 導航時先結束編輯模式（對照 restorePage
-    // 同款守門）。必須在下方 marker 剝除「之前」呼叫——toggleEditMode(false) 靠
-    // marker 找回要清 contenteditable / shinkansen-editable 的元素；殘存共用元素
-    // （header 等）的這些 attribute 不清，後續 sticky 續翻會被偵測層排除永不再翻
-    SK.exitEditModeIfActive?.();
-    SK.cancelRescan();
-    // v1.10.46(批次 2-4):SPA 換頁時 abort in-flight 的 rescan 批次——舊頁 rescan 的
-    // 晚到回應不得注入新頁(translateUnitsByProvider 統一掛的 rescan signal 在此失效)
-    SK.abortRescanRuns?.();
-    stopSpaObserver();
-    // v1.10.57: SPA 子頁導航時站點常保留部分舊節點(header / nav / 共用區塊)。這些節點仍
-    // 掛 marker + 顯示譯文,但下面馬上要 clear originalHTML/translatedHTML → 還原資料消失
-    // → 孤兒譯文。隨後 sticky 續翻時 collectParagraphs 看到的是譯文(isAlreadyInTarget 全跳)
-    // → 空翻 → STATE.translated 永遠回不來 → popup / icon 與畫面永久不一致(殭屍狀態,
-    // 「已翻譯頁面點 url 延伸子孫 url」實測重現)。解法:clear 之前先把仍 connected 的注入
-    // 節點還原回原文,讓續翻看到原文正常翻;已翻過的舊內容重翻走 cache hit(近乎零成本),
-    // 只有子頁真新內容才打 API。single / dual / nodeValue mutate 三種注入痕跡都要清。
-    // v2.0.85: detached el 也照樣還原（與 content.js restoreInjectedDom 同修法）——
-    // framework 可能 detach 後 reattach 同一節點,只還原 connected 會讓 reattach 回來的
-    // 節點帶著譯文 + marker 殭屍殘留
-    let _spaStripped = 0;
-    STATE.originalHTML.forEach((originalHTML, el) => {
-      // AMO source review: originalHTML 來自本 extension 翻譯前自存的原始 DOM 字串,純還原用。
-      // 2026-09-11 code review §3.1-2：innerHTML 沒動過的元素不重寫（同 content.js restore 守門）
-      if (el.innerHTML !== originalHTML) el.innerHTML = originalHTML;
-      el.removeAttribute('data-shinkansen-translated');
-      SK.restoreLocaleStyling?.(el);
-      _spaStripped++;
-    });
-    // dual wrapper(同時清 data-shinkansen-dual-source attribute)
-    if (STATE.translatedMode === 'dual' || (STATE.translationCache && STATE.translationCache.size > 0)) {
-      SK.removeDualWrappers?.();
-    }
-    // framework-managed nodeValue mutate:還原 text node + 清 marker（v2.0.85: detached 也寫,同上）
-    if (STATE.nodeValueMutateBackup && STATE.nodeValueMutateBackup.size > 0) {
-      STATE.nodeValueMutateBackup.forEach((backup, el) => {
-        backup.forEach(({ node, originalValue }) => {
-          if (node) { try { node.nodeValue = originalValue; } catch (_) {} }
-        });
-        try {
-          el.removeAttribute('data-shinkansen-nodevalue-mutated');
-          SK.restoreLocaleStyling?.(el);
-        } catch (_) {}
-      });
-    }
-    STATE.originalHTML.clear();
-    STATE.translatedHTML.clear();
-    STATE.translatedHTMLByText?.clear?.();
-    STATE.originalText?.clear?.();
-    STATE.translationCache?.clear?.();
-    STATE.nodeValueMutateBackup?.clear?.();
-    STATE.originalLang?.clear?.();
-    STATE.originalFontFamily?.clear?.();
-    STATE.hoverTranslated = false;  // 換頁後懸停翻譯痕跡已隨簿記清掉
-    SK.restoreDocLang?.();  // v2.0.73:SPA 換頁後新內容是原文,<html lang> 還原原值
-    // v2.0.85: Map 已全清,掃掉簿記追不到的無主殭屍 marker(與 restoreInjectedDom 同)
-    SK.sweepOrphanTranslationMarkers?.();
-    STATE.translated = false;
+    // 頁面交回原文走 content.js resetPageState（與還原、取消翻譯共用的單一實作）：結束編輯模式
+    //（必須在 marker 剝除之前——靠 marker 找回要清 contenteditable 的元素）、停 rescan 計時與
+    // 進行中批次（舊頁 rescan 的晚到回應不得注入新頁）、停 SPA observer、三軌注入痕跡還原、
+    // 清簿記 Map、還原 <html lang>、掃無主 marker、清紅點。
+    // 為什麼換頁要先還原：站點常保留部分舊節點（header / nav / 共用區塊），這些節點仍掛 marker
+    // 並顯示譯文；簿記清掉後它們成了還原不了的孤兒譯文，接著 sticky 續翻時偵測層看到的是譯文
+    // 而全數跳過 → 空翻 → 狀態永遠回不來。先還原成原文，續翻才看得到原文（已翻過的走快取）。
+    // 脫離 DOM 的節點也照樣還原：framework 可能 detach 後 reattach 同一個節點。
+    // 換頁保留延續翻譯與翻譯設定（keepSticky / keepContext）：續翻要沿用同一組
+    const _spaStripped = STATE.originalHTML.size;
+    SK.resetPageState({ keepSticky: true, keepContext: true });
     STATE._glossaryPromise = null;
-    SK.safeSendMessage({ type: 'CLEAR_BADGE' }).catch(() => {});
     SK.hideToast();
     SK.sendLog('info', 'spa', 'SPA navigation detected, state reset', { url: location.href, stickyTranslate: STATE.stickyTranslate, strippedConnected: _spaStripped });
   }
@@ -119,7 +72,7 @@
       if (!domainRules?.whitelist?.length) return false;
       // 比對規則(含使用者貼整段網址時的正規化)統一走 lib/domain-utils.js 單一來源,
       // 讓 `https://stratechery.com/`、`stratechery.com/`、`stratechery.com` 三者等價。
-      return window.__SKDomain.matchDomain(location.hostname, domainRules.whitelist);
+      return window.__SKDomain.matchDomain(SK.getFrameHostname(), domainRules.whitelist);
     } catch (err) {
       SK.sendLog('warn', 'system', 'isDomainWhitelisted: failed to read storage', { error: err.message });
       return false;
@@ -394,6 +347,9 @@
     if (typeof window === 'undefined') return;
     _preClickListenerAdded = true;
     window.addEventListener('mousedown', (e) => {
+      // 只有主鍵（左鍵 / 觸控點按）會啟動頁面的點擊行為。右鍵開選單、中鍵開新分頁都不會讓
+      // framework 重新 render 這段內容，還原只會讓譯文閃回原文再重翻一次
+      if (e.button !== 0) return;
       if (!STATE.nodeValueMutateBackup || STATE.nodeValueMutateBackup.size === 0) return;
       const target = e.target;
       if (!target || target.nodeType !== Node.ELEMENT_NODE) return;
@@ -459,8 +415,10 @@
     SK.sendLog('info', 'spa', 'SPA observer started');
   };
 
-  // v1.8.14: 把 STATE.translatedHTML 與 STATE.translationCache 的元素全部 observe,
-  // IO callback 維護 guardVisibleSet,sweep 用該 set 做 subset。
+  // v1.8.14: 把 STATE.translatedHTML 的元素全部 observe,IO callback 維護 guardVisibleSet。
+  // 讀 guardVisibleSet 的只有 innerHTML 軌的 sweep（runContentGuardHtml）；雙語軌
+  // （runContentGuardDual）直接走整張 STATE.translationCache、不看這個子集，所以雙語注入的
+  // 元素（STATE.translationCache 的 key）不訂閱——訂閱了也沒有人讀，只是白佔 IO 的觀察名額
   function initGuardIntersectionObserver() {
     if (guardIntersectionObserver) return;
     if (typeof IntersectionObserver === 'undefined') return; // Safari 舊版 fallback
@@ -475,11 +433,6 @@
     if (STATE.translatedHTML) {
       for (const el of STATE.translatedHTML.keys()) {
         if (el.isConnected) guardIntersectionObserver.observe(el);
-      }
-    }
-    if (STATE.translationCache) {
-      for (const el of STATE.translationCache.keys()) {
-        if (el && el.isConnected) guardIntersectionObserver.observe(el);
       }
     }
   }
@@ -642,6 +595,38 @@
     }
   };
 
+  // 「把先前存下的譯後 HTML 寫進一個全新的元素」的單一實作。兩條零 API 重用路徑共用：
+  //   - spaByTextReuse：rescan 收到的新元素，文字命中 byText cache
+  //   - reapplyOnDetachReattach：mutation 裡「移除已譯元素 + 加入同文字新元素」的配對
+  // 兩條各寫一份時防護會 drift（後者曾漏掉前三項），所以防護只寫在這裡：
+  //   1. 框架管理中的元素不直接寫 innerHTML（會把框架掛著的子節點換成孤兒，之後的更新對不上）
+  //      → 回 'framework'，由呼叫端丟回正常翻譯路徑（那條路徑對這類元素走 nodeValue 改寫 / dual；
+  //      譯文有背景快取，不會重新計費）
+  //   2. 覆寫前先快照原文（含 lang / font-family）——此刻 el 顯示的正是新掛上的原文。少這步的話
+  //      restorePage / resetForSpaNavigation 以 STATE.originalHTML 為迭代源，重用注入的元素
+  //      不在其中 → 按還原後殘留殭屍譯文段
+  //   3. 祖先若也在 translatedHTML（外層段落同時被收成單元），它的 baseline 還是寫入前的內容，
+  //      不刷新的話下一輪 Guard 會拿舊 baseline 把這裡沖回原文
+  //   4. 新元素進 Guard 的 IO 訂閱
+  // 回傳 'ok' | 'framework' | 'error'（innerHTML 寫入失敗，罕見，例如 contenteditable 父限制）
+  function applySavedTranslationTo(el, savedHTML, originalText) {
+    if (SK.isFrameworkManaged?.(el)) return 'framework';
+    try {
+      SK.snapshotOnce?.(el);
+      // AMO source review: savedHTML 來自 STATE.translatedHTML / STATE.translatedHTMLByText(本 extension
+      // 自存的 inject 後 innerHTML),無 user input 流入。see BUILD-FIREFOX.md §innerHTML
+      el.innerHTML = savedHTML;
+      el.setAttribute('data-shinkansen-translated', '1');
+      STATE.translatedHTML.set(el, savedHTML);
+      STATE.originalText?.set?.(el, originalText);
+      SK.refreshAncestorSavedHTML?.(el);
+      SK._guardObserveEl?.(el);
+      return 'ok';
+    } catch (_) {
+      return 'error';
+    }
+  }
+
   // SPA observer rescan 收進的 newUnits 預檢:對 element unit 用 textContent 查 byText cache,
   // 命中 → reuse 既有譯文 inject + 加 attribute + 補 STATE.translatedHTML,從 newUnits 移除。
   // fragment unit 暫不適用(by-text key 對應 fragment 文字而非 el.textContent,
@@ -665,33 +650,17 @@
       const text = (unit.el.textContent || '').trim();
       const savedHTML = STATE.translatedHTMLByText.get(text);
       if (!savedHTML) { remaining.push(unit); continue; }
-      // 框架管理中的元素不直接寫 innerHTML（會把框架掛著的子節點換成孤兒，之後的更新對不上）：
-      // 丟回正常翻譯路徑，那條路徑對這類元素走 nodeValue 改寫 / dual；譯文有背景快取，不會重新計費
-      if (SK.isFrameworkManaged?.(unit.el)) { remaining.push(unit); continue; }
+      // 寫入與防護（框架管理中的元素不寫、先快照原文、刷新祖先 baseline）見 applySavedTranslationTo
+      const outcome = applySavedTranslationTo(unit.el, savedHTML, text);
+      // 框架管理中的元素 → 丟回正常翻譯路徑
+      if (outcome === 'framework') { remaining.push(unit); continue; }
       // LRU touch:命中即重插,讓熱 entry(virtualization 反覆 remount 的段)
       // 不被容量淘汰(review B8)
       STATE.translatedHTMLByText.delete(text);
       STATE.translatedHTMLByText.set(text, savedHTML);
-      try {
-        // 覆寫前先快照原文——此刻 el 顯示的正是 remount 後的原文。少這步的話
-        // restorePage / resetForSpaNavigation 都以 STATE.originalHTML 為迭代源，
-        // reuse 注入的元素不在其中 → 按還原後殘留殭屍譯文段
-        SK.snapshotOnce?.(unit.el);
-        // AMO source review: savedHTML 來自 STATE.translatedHTMLByText(本 extension 自存
-        // 的 inject 後 innerHTML),無 user input 流入。see BUILD-FIREFOX.md §innerHTML
-        unit.el.innerHTML = savedHTML;
-        unit.el.setAttribute('data-shinkansen-translated', '1');
-        STATE.translatedHTML.set(unit.el, savedHTML);
-        STATE.originalText?.set?.(unit.el, text);
-        // 祖先若也在 translatedHTML（外層段落同時被收成單元），它的 baseline 還是 reuse 前的內容，
-        // 不刷新的話下一輪 Guard 會拿舊 baseline 把這裡沖回原文
-        SK.refreshAncestorSavedHTML?.(unit.el);
-        SK._guardObserveEl?.(unit.el);
-        reused.push(unit);
-      } catch (_) {
-        // innerHTML write 失敗(罕見,例如 contenteditable 父限制)→ 丟回 remaining 走正常翻譯
-        remaining.push(unit);
-      }
+      // innerHTML write 失敗 → 丟回 remaining 走正常翻譯
+      if (outcome === 'ok') reused.push(unit);
+      else remaining.push(unit);
     }
     return { reused, remaining };
   };
@@ -736,6 +705,35 @@
 
   // ─── Content Guard ────────────────────────────────────
 
+  // innerHTML 偏離 baseline 時，先分辨「譯文被蓋掉」與「頁面在更新自己的圖片」（issue #75）。
+  // 圖片載入後頁面常會補寬高、換 src、插拔 loading 佔位，innerHTML 因此不同但譯文完好；
+  // 這時整段寫回會重建所有圖片，圖片重新載入又觸發同樣的改動，變成每秒重建一次的無限循環
+  // （畫面閃動、內容高度跳動）。
+  // 判準只看結構：兩邊都拿掉「媒體節點」與「沒有文字的元素」（BR 保留），剩下的文字與帶文字的
+  // 元素完全相同 = 譯文沒被動過 → 把現況收成新 baseline，不寫 DOM。
+  // 解析放在 <template> 內：內容屬於不執行的文件，不會載入圖片、不會觸發 onload。
+  function guardTextProjection(html) {
+    const tpl = document.createElement('template');
+    // AMO source review: html 來自頁面現有 DOM 或 STATE.translatedHTML 的 innerHTML 字串，
+    // 只在 <template> 的 inert 文件內解析供比對，不會插入頁面。
+    tpl.innerHTML = html;
+    // 倒序 = 子先於父：子節點拿掉後變空的外框，輪到它時一併拿掉
+    for (const n of Array.from(tpl.content.querySelectorAll('*')).reverse()) {
+      if (n.tagName === 'BR') continue;
+      if (SK.isMediaLikeElement(n) || !(n.textContent || '').trim()) n.remove();
+    }
+    tpl.content.normalize();
+    return tpl.innerHTML;
+  }
+  // true = 譯文真的被改掉，呼叫端要寫回 savedHTML；false = 沒偏離，或只是媒體變動（baseline 已更新）
+  function guardNeedsRestore(el, savedHTML) {
+    const current = el.innerHTML;
+    if (current === savedHTML) return false;
+    if (guardTextProjection(current) !== guardTextProjection(savedHTML)) return true;
+    STATE.translatedHTML.set(el, current);
+    return false;
+  }
+
   function runContentGuard() {
     if (!STATE.translated) return;
     // v1.6.10: 分頁隱藏時跳過——使用者看不到的內容無需即時修復,且 sweep
@@ -764,32 +762,51 @@
       runContentGuardDual(false);
     }
     runContentGuardNvMutate(false);
-    let restored = 0;
-    // v1.8.14: 優先走 IO subset(viewport 附近的 entry),沒 IO 時 fallback 全表
-    const candidates = guardVisibleSet
-      ? guardVisibleSet
-      : STATE.translatedHTML.keys();
-    for (const el of candidates) {
-      const savedHTML = STATE.translatedHTML.get(el);
-      if (savedHTML == null) continue; // IO subset 可能含已被 restorePage 清掉的元素
-      if (!el.isConnected) continue;
-      if (el.innerHTML === savedHTML) continue;
-      // v1.5.5: 編輯模式下使用者正在改譯文，innerHTML 偏離 savedHTML 是預期的，
-      // guard 不能覆蓋——否則每秒一次 sweep 會把使用者剛打的字蓋回去。
-      if (el.getAttribute('contenteditable') === 'true') continue;
-      // IO subset 已過濾 viewport,fallback 路徑才需 rect 防護
-      if (!guardVisibleSet) {
-        const rect = el.getBoundingClientRect();
-        if (rect.bottom < -500 || rect.top > window.innerHeight + 500) continue;
-      }
-      // AMO source review: savedHTML 來自 STATE.translatedHTML(本 extension 自己用
-      // el.innerHTML 讀出來再存的譯後 DOM 字串),沒有 user input 流入。see BUILD-FIREFOX.md §innerHTML
-      el.innerHTML = savedHTML;
-      restored++;
-    }
+    const restored = runContentGuardHtml(false);
     if (restored > 0) {
       SK.sendLog('info', 'guard', `Content guard restored ${restored} overwritten nodes`);
     }
+  }
+
+  // Guard「把已存譯文寫回被蓋掉的元素」的單一實作。每秒 sweep（runContentGuardHtml）與
+  // mutation 驅動的即時寫回（restoreOnInnerMutation）都走這裡，跳過條件不會各自 drift：
+  //   - 已不在 STATE.translatedHTML（restorePage 清掉了）/ 已 detach → 不處理
+  //   - 編輯模式（contenteditable）：使用者正在改譯文，innerHTML 偏離 savedHTML 是預期的，
+  //     寫回會把使用者剛打的字蓋掉
+  //   - guardNeedsRestore 判定只是媒體變動 → 收成新 baseline，不寫 DOM
+  //   - capped：頁面持續對抗時，同一元素 60 秒內最多寫回 8 次（與 nv 軌同一組上限）。
+  //     每秒 sweep 用；mutation 驅動那條由呼叫端自己的 200ms cooldown 限頻
+  // 回傳是否真的寫回
+  function guardRestoreOne(el, { capped }) {
+    const savedHTML = STATE.translatedHTML.get(el);
+    if (savedHTML == null) return false;
+    if (!el.isConnected) return false;
+    if (el.getAttribute('contenteditable') === 'true') return false;
+    if (!guardNeedsRestore(el, savedHTML)) return false;
+    if (capped && !guardTryIntervene(htmlGuardInterveneCount, el)) return false;
+    // AMO source review: savedHTML 來自 STATE.translatedHTML(本 extension 自己用
+    // el.innerHTML 讀出來再存的譯後 DOM 字串),沒有 user input 流入。see BUILD-FIREFOX.md §innerHTML
+    el.innerHTML = savedHTML;
+    return true;
+  }
+
+  // innerHTML 軌的 sweep 本體。ignoreViewport=true 只給測試入口（SK.testRunContentGuard）用：
+  // 掃整張表、不看元素是否在 viewport 附近；其餘（跳過條件、停損）與正式 sweep 完全同一段
+  function runContentGuardHtml(ignoreViewport) {
+    let restored = 0;
+    // v1.8.14: 優先走 IO subset(viewport 附近的 entry),沒 IO 時 fallback 全表
+    const useVisibleSet = !ignoreViewport && !!guardVisibleSet;
+    const candidates = useVisibleSet ? guardVisibleSet : STATE.translatedHTML.keys();
+    for (const el of candidates) {
+      // IO subset 已過濾 viewport,fallback 路徑才需 rect 防護
+      if (!ignoreViewport && !useVisibleSet) {
+        if (!STATE.translatedHTML.has(el) || !el.isConnected) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.bottom < -500 || rect.top > window.innerHeight + 500) continue;
+      }
+      if (guardRestoreOne(el, { capped: true })) restored++;
+    }
+    return restored;
   }
 
   // v1.10.49: nv-mutate 元素巡檢 — detectAndUnmarkExpandedNodeValueMutate Path E
@@ -822,12 +839,16 @@
   const NV_GUARD_INTERVENE_MAX = 8;
   const NV_GUARD_INTERVENE_DECAY_MS = 60_000;
   const nvGuardInterveneCount = new WeakMap(); // el → { n, lastT }
+  const htmlGuardInterveneCount = new WeakMap(); // 同上，innerHTML 軌每秒 sweep 用（issue #75）
   function nvGuardTryIntervene(el) {
+    return guardTryIntervene(nvGuardInterveneCount, el);
+  }
+  function guardTryIntervene(counts, el) {
     const now = Date.now();
-    const rec = nvGuardInterveneCount.get(el);
+    const rec = counts.get(el);
     const n = (rec && now - rec.lastT <= NV_GUARD_INTERVENE_DECAY_MS) ? rec.n : 0;
     if (n >= NV_GUARD_INTERVENE_MAX) return false;
-    nvGuardInterveneCount.set(el, { n: n + 1, lastT: now });
+    counts.set(el, { n: n + 1, lastT: now });
     return true;
   }
 
@@ -902,6 +923,31 @@
     return !!(rec.plain && SK.tryInjectNodeValueMutate?.(el, rec.plain, []));
   }
 
+  // ─── nv 重套判準與動作（單一實作）──────────────────────
+  // 每秒 sweep（runContentGuardNvMutate）與 mutation 驅動的 A4
+  //（detectAndUnmarkExpandedNodeValueMutate）都要回答同一個問題：「這個 nv 注入的元素現在顯示的是
+  // 原文嗎？是的話把存下的譯文原地重套」。判準與動作只寫在這兩個函式，兩條路徑不各自組條件。
+  // 兩條路徑「刻意不同」的部分留在各自的呼叫端：
+  //   - 健康譯文守門（nvBackupIntact / nvTextEqualsPlain）只有 sweep 有——A4 必須先有 trigger
+  //    （框架真的動過 DOM）才會走到重套，且 Path C / D 的觸發態 backup 可能仍完好，加了會搶走
+  //     那兩條的設計語意
+  //   - 「backup 全 detach」只有 sweep 當成介入條件之一（A4 以 Path E 的 trigger 表達同一件事）
+  //   - 重套失敗後怎麼收（sweep 的暫停模式放回舊 backup；其餘走 unmark 重翻）
+  // 判準：元素現在的可見文字回到原文——整段等於原文（nvRevertedToOrigText，不依賴 backup），
+  // 或含有某個 backup 節點的原文值且沒有明顯變長（nvMutateRevertedToOriginal，涵蓋部分還原）
+  function nvShowsOriginal(backup, origText, curText) {
+    return nvRevertedToOrigText(origText, curText) || nvMutateRevertedToOriginal(backup, origText, curText);
+  }
+  // 動作：先清掉 stale backup（讓 tryInjectNodeValueMutate 以「現在的原文 node」重建新 refs），
+  // 重套成功就補回兩個標記。失敗時 backup 已清，呼叫端自行決定放回或走 unmark
+  function nvReapplyInPlace(el, saved) {
+    STATE.nodeValueMutateBackup.delete(el);
+    if (!nvReapplySaved(el, saved)) return false;
+    el.setAttribute('data-shinkansen-nodevalue-mutated', '1');
+    el.setAttribute('data-shinkansen-translated', '1');
+    return true;
+  }
+
   function runContentGuardNvMutate(ignoreViewport, reapplyOnly) {
     if (!STATE.nodeValueMutateBackup || STATE.nodeValueMutateBackup.size === 0) return 0;
     let reapplied = 0;
@@ -920,33 +966,28 @@
       if (nvBackupIntact(backup)
           || (savedTranslation && nvTextEqualsPlain(curText, savedTranslation.plain))) continue;
       const allDetached = backup.every(entry => !entry?.node?.isConnected);
-      // reverted:譯文被 framework 打回原文(全部或部分,不論換新 node / reset nodeValue /
+      // showsOriginal:譯文被 framework 打回原文(全部或部分,不論換新 node / reset nodeValue /
       // 只重繪部分節點)。取代原本只認「backup 全 detach」的判準——後者漏掉多 text node
       // 元素被「部分重繪 / reuse-node reset」打回原文的形(2026-07-02 NYT figcaption 實測)。
-      const reverted = nvMutateRevertedToOriginal(backup, origText, curText);
-      // v2.0.57(洞 3):revertedToOrig 完全不依賴 backup refs / 值——backup 在多輪
-      // 重建後 originalValue 可能 stale(見 nvRevertedToOrigText 註解),只靠上兩個
-      // 判準會永久跳過「畫面已回到原文」的元素。
-      const revertedToOrig = nvRevertedToOrigText(origText, curText);
-      // 介入條件:framework 換過整批 node(allDetached)或元素顯示出原文(reverted /
-      // revertedToOrig)。健康譯文(沒被框架動過、顯示中文)皆不成立 → 跳過維持 no-op。
+      // v2.0.57(洞 3):其中「整段等於原文」那一半完全不依賴 backup refs / 值——backup 在多輪
+      // 重建後 originalValue 可能 stale(見 nvRevertedToOrigText 註解),只靠 backup 的判準會
+      // 永久跳過「畫面已回到原文」的元素。判準本體見 nvShowsOriginal（與 A4 共用）
+      const showsOriginal = nvShowsOriginal(backup, origText, curText);
+      // 介入條件:framework 換過整批 node(allDetached)或元素顯示出原文(showsOriginal)。
+      // 健康譯文(沒被框架動過、顯示中文)皆不成立 → 跳過維持 no-op。
       // 「全 detach + 內容換新(非還原)」落到下方 path 2 unmark 重翻;
-      // 「部分 detach + 展開新內容(X show-more)」三判準皆 false → 跳過,交給 A4。
-      if (!allDetached && !reverted && !revertedToOrig) continue;
+      // 「部分 detach + 展開新內容(X show-more)」兩者皆 false → 跳過,交給 A4。
+      if (!allDetached && !showsOriginal) continue;
       if (!ignoreViewport) {
         const rect = el.getBoundingClientRect();
         if (rect.bottom < -500 || rect.top > window.innerHeight + 500) continue;
       }
       if (!nvGuardTryIntervene(el)) continue;
 
-      if (savedTranslation && (reverted || revertedToOrig)) {
-        // 路徑 1:譯文被打回原文 → 重套譯文。先清 stale backup 讓
-        // tryInjectNodeValueMutate 以「現在的原文 node」重建 backup(新 refs)。
+      if (savedTranslation && showsOriginal) {
+        // 路徑 1:譯文被打回原文 → 重套譯文（nvReapplyInPlace 會先清 stale backup）
         const prevBackup = STATE.nodeValueMutateBackup.get(el);
-        STATE.nodeValueMutateBackup.delete(el);
-        if (nvReapplySaved(el, savedTranslation)) {
-          el.setAttribute('data-shinkansen-nodevalue-mutated', '1');
-          el.setAttribute('data-shinkansen-translated', '1');
+        if (nvReapplyInPlace(el, savedTranslation)) {
           reapplied++;
           continue;
         }
@@ -1046,15 +1087,8 @@
     if (STATE.translatedMode === 'dual' || (STATE.translationCache && STATE.translationCache.size > 0)) {
       restored += runContentGuardDual(true);
     }
-    for (const [el, savedHTML] of STATE.translatedHTML) {
-      if (!el.isConnected) continue;
-      if (el.innerHTML === savedHTML) continue;
-      // v1.5.5: 與 runContentGuard 對齊——編輯模式 contenteditable 元素不修復
-      if (el.getAttribute('contenteditable') === 'true') continue;
-      // AMO source review: savedHTML 來自 STATE.translatedHTML(本 extension 自存),無 user input。
-      el.innerHTML = savedHTML;
-      restored++;
-    }
+    // 與正式 sweep 同一段（跳過條件、停損都一樣），只差不看 viewport
+    restored += runContentGuardHtml(true);
     return restored;
   };
 
@@ -1085,6 +1119,57 @@
   //      (容器內既有已譯內容不在 root 子樹 → 零重翻 / 零 echo 風險)
   const _scopedRescanRoots = new Set();
   const SCOPED_RESCAN_MAX_ROOTS = 300; // 防暴長;超限的晚載內容等下輪 mutation 再收
+
+  // mutation 驅動的譯文守護延到下一幀執行（理由見 onSpaObserverMutations 內註解）。
+  // 整個 content script 同時只排一個 rAF，各批 mutation 累積進同一個佇列、該幀一次處理。
+  // 原本每批 mutation 各排一個 rAF、各自閉包住那一批 records：分頁在背景時 rAF 不會執行，
+  // 頁面持續有 DOM 變動（聊天室、即時看板、輪播）就一路累積閉包與已移除的節點，回前景的
+  // 第一幀再全部跑一遍。佇列有上限：超過就丟最舊的——丟掉的那些只是少了「即時」寫回，
+  // 每秒一次的 sweep 回前景後照樣會修（sweep 在背景分頁本來就不跑，見 runContentGuard）
+  const DEFERRED_RESTORE_MAX_RECORDS = 2000;
+  let _deferredRestoreQueue = [];
+  let _deferredRestoreScheduled = false;
+  function flushDeferredRestore() {
+    _deferredRestoreScheduled = false;
+    const mutations = _deferredRestoreQueue;
+    _deferredRestoreQueue = [];
+    if (mutations.length === 0) return;
+    if (contentGuardExternallyPaused || !STATE.translated) return; // 排隊期間頁面已交回原文 / 讓位
+    const sinceInteraction = Date.now() - (SK._lastInteractionT || 0);
+    if (sinceInteraction < SK.USER_INTERACTION_BLACKOUT_MS) {
+      // Blackout 內:不 sync restore。Framework re-render 自己處理 DOM,
+      // 之後 armSpaObserverRescan 走 idle gate 安全 inject 新譯文。
+      return;
+    }
+    restoreOnInnerMutation(mutations);
+    // detect-replacement:框架把整個被翻譯的 element detach 換上一個渲染原文的新 element。
+    // Content Guard 對這 case 失效——舊 el !isConnected 直接 continue,新 el 不在
+    // STATE.translatedHTML 也認不出。跨 mutation 累積 removed + added 對比文字(真實
+    // framework 常用 mutation A: remove only / mutation B: add only 的拆分模式),
+    // 找到配對就把譯文 reapply 到新 element 並把 STATE 的 key 從舊 el 轉到新 el。
+    reapplyOnDetachReattach(mutations);
+  }
+  function queueDeferredRestore(mutations) {
+    for (const m of mutations) _deferredRestoreQueue.push(m);
+    const overflow = _deferredRestoreQueue.length - DEFERRED_RESTORE_MAX_RECORDS;
+    if (overflow > 0) _deferredRestoreQueue.splice(0, overflow);
+    if (_deferredRestoreScheduled) return;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      _deferredRestoreScheduled = true;
+      window.requestAnimationFrame(flushDeferredRestore);
+    } else {
+      flushDeferredRestore();
+    }
+  }
+  // 測試 seam：佇列長度與是否已排程（唯讀）
+  SK._deferredRestoreDebug = () => ({ queued: _deferredRestoreQueue.length, scheduled: _deferredRestoreScheduled });
+  // 自己注入的雙語 wrapper（或 wrapper 內的節點）不是頁面的新內容。不排除的話，每輪雙語注入
+  // 都會被當成「有新內容」多排一次整頁 rescan（collectParagraphs 走完整頁才發現沒有東西可收）
+  const _WRAPPER_TAG_UPPER = SK.TRANSLATION_WRAPPER_TAG.toUpperCase();
+  function isOwnDualWrapperNode(n) {
+    return n.nodeType === Node.ELEMENT_NODE &&
+      (n.tagName === _WRAPPER_TAG_UPPER || !!n.closest?.(SK.TRANSLATION_WRAPPER_TAG));
+  }
   function onSpaObserverMutations(mutations) {
     _dbgMutationBatchesSeen++;
     // v1.10.65: JRead 閱讀模式期間讓位（同 runContentGuard）——不 stopSpaObserver、
@@ -1107,27 +1192,7 @@
     // 展開的真實 case)。RAF 在下次 paint 之前 fire,React commit 必已完。Blackout
     // window 內(click 後 2s)完全跳過 sync restore,讓 framework 自己處理新內容,
     // Shinkansen 等 armSpaObserverRescan debounce 1s + idle gate 完整 inject path。
-    const win = typeof window !== 'undefined' ? window : null;
-    const deferredRestore = () => {
-      const sinceInteraction = Date.now() - (SK._lastInteractionT || 0);
-      if (sinceInteraction < SK.USER_INTERACTION_BLACKOUT_MS) {
-        // Blackout 內:不 sync restore。Framework re-render 自己處理 DOM,
-        // 之後 armSpaObserverRescan 走 idle gate 安全 inject 新譯文。
-        return;
-      }
-      restoreOnInnerMutation(mutations);
-      // detect-replacement:框架把整個被翻譯的 element detach 換上一個渲染原文的新 element。
-      // Content Guard 對這 case 失效——舊 el !isConnected 直接 continue,新 el 不在
-      // STATE.translatedHTML 也認不出。跨 mutation 累積 removed + added 對比文字(真實
-      // framework 常用 mutation A: remove only / mutation B: add only 的拆分模式),
-      // 找到配對就把譯文 reapply 到新 element 並把 STATE 的 key 從舊 el 轉到新 el。
-      reapplyOnDetachReattach(mutations);
-    };
-    if (win && typeof win.requestAnimationFrame === 'function') {
-      win.requestAnimationFrame(deferredRestore);
-    } else {
-      deferredRestore();
-    }
+    queueDeferredRestore(mutations);
 
     // v1.9.27: detect 「使用者點按鈕後 framework in-place 改 dual-source element 內容
     // 做展開」(典型:X 推文點顯示更多)。沿 mutation target 往上找 translationCache key
@@ -1151,6 +1216,7 @@
         if (n.nodeType !== Node.ELEMENT_NODE) continue;
         if ((n.textContent || '').trim().length <= 10) continue;
         if (n.hasAttribute('data-shinkansen-translated')) continue; // 框架重掛已譯節點交給 guard
+        if (isOwnDualWrapperNode(n)) continue; // 自己注入的雙語 wrapper 不是晚載內容
         if (_scopedRescanRoots.size >= SCOPED_RESCAN_MAX_ROOTS) break;
         SK.refreshAncestorSavedHTML?.(n); // guard baseline 吸收 append,rAF restore 不沖掉
         _scopedRescanRoots.add(n);
@@ -1170,6 +1236,7 @@
       !(m.target.nodeType === 1 && m.target.closest?.('.ytp-caption-window-container, .ytp-caption-segment')) &&
       Array.from(m.addedNodes).some(n =>
         n.nodeType === Node.ELEMENT_NODE && n.textContent.trim().length > 10 &&
+        !isOwnDualWrapperNode(n) &&
         !n.classList?.contains('ytp-caption-segment') &&
         !n.closest?.('.ytp-caption-window-container')
       )
@@ -1395,15 +1462,12 @@
         const _saved = STATE.nvMutateTranslation?.get?.(el);
         const _cur = (el.textContent || '').trim();
         const _backupNow = STATE.nodeValueMutateBackup.get(el);
-        // v2.0.57(洞 3):判準與停損跟 runContentGuardNvMutate 對齊——
-        // nvRevertedToOrigText 不依賴 backup 值;nvGuardTryIntervene 滾動停損。
+        // 判準、動作與停損都跟 runContentGuardNvMutate 共用同一份
+        //（nvShowsOriginal / nvReapplyInPlace / nvGuardTryIntervene 滾動停損）
         if (_saved && _backupNow
-            && (nvRevertedToOrigText(origText, _cur) || nvMutateRevertedToOriginal(_backupNow, origText, _cur))
+            && nvShowsOriginal(_backupNow, origText, _cur)
             && nvGuardTryIntervene(el)) {
-          STATE.nodeValueMutateBackup.delete(el);
-          if (nvReapplySaved(el, _saved)) {
-            el.setAttribute('data-shinkansen-nodevalue-mutated', '1');
-            el.setAttribute('data-shinkansen-translated', '1');
+          if (nvReapplyInPlace(el, _saved)) {
             SK.sendLog?.('info', 'spa', `detect-expanded-nv-mutate: reapplied translation (was ${trigger})`);
             continue;
           }
@@ -1452,8 +1516,9 @@
   // maxWait 保證即使連續滑也至少 SPA_OBSERVER_MAX_WAIT_MS 一次 fire,使用者體感
   // 「滑動期間譯文也會週期性追上」。
   function armSpaObserverRescan() {
-    // v1.9.27 Layer 13:per-host fast profile(X / Threads / Reddit / Mastodon)
-    // 把 1s/2s 縮到 250ms/500ms,對應虛擬化 timeline 邊滑邊讀 UX。SPEC-PRIVATE §25.20。
+    // 時間參數由 SK.getObserverTiming() 決定。它留有「特定站點用較短時間」的分支，但站點清單
+    // （SK.SPA_OBSERVER_FAST_HOSTS）目前是空的——實測縮短後體感更差已撤回（SPEC-PRIVATE §25.20.5），
+    // 所以現在所有站點都走預設的 SPA_OBSERVER_DEBOUNCE_MS / SPA_OBSERVER_MAX_WAIT_MS。
     const timing = (typeof SK.getObserverTiming === 'function')
       ? SK.getObserverTiming()
       : { debounce: SK.SPA_OBSERVER_DEBOUNCE_MS, maxWait: SK.SPA_OBSERVER_MAX_WAIT_MS };
@@ -1519,30 +1584,48 @@
     }
     if (removedTrans.length === 0 || addedAll.length === 0) return;
     let restored = 0;
+    let frameworkSkipped = 0;
     for (const r of removedTrans) {
       for (const added of addedAll) {
         const addedText = (added.textContent || '').trim();
         if (addedText !== r.originalText) continue;
-        try {
-          // AMO source review: r.savedHTML 來自 STATE.translatedHTML(本 extension 自存),無 user input。
-          added.innerHTML = r.savedHTML;
-        } catch (_) { continue; }
-        added.setAttribute('data-shinkansen-translated', '1');
-        STATE.translatedHTML.delete(r.el);
-        STATE.translatedHTML.set(added, r.savedHTML);
-        STATE.originalText.delete(r.el);
-        STATE.originalText.set(added, r.originalText);
-        if (STATE.originalHTML.has(r.el)) {
+        // 已被別條路徑處理過（同批 mutation 內另一個 removed 配到同一個 added）不重寫
+        if (added.hasAttribute('data-shinkansen-translated')) continue;
+        // 原文 HTML 沿用舊元素當初的快照（先放好，applySavedTranslationTo 內的 snapshotOnce 不會覆蓋）；
+        // lang / font-family 由 snapshotOnce 讀新元素自己的現況——新元素沒被套過譯文語系樣式
+        const hadOriginalHTML = STATE.originalHTML.has(added);
+        if (!hadOriginalHTML && STATE.originalHTML.has(r.el)) {
           STATE.originalHTML.set(added, STATE.originalHTML.get(r.el));
-          STATE.originalHTML.delete(r.el);
         }
-        SK._guardObserveEl?.(added);
+        // 寫入與防護與 by-text 重用共用同一份（見 applySavedTranslationTo）
+        const outcome = applySavedTranslationTo(added, r.savedHTML, r.originalText);
+        if (outcome !== 'ok') {
+          if (!hadOriginalHTML) STATE.originalHTML.delete(added);
+          if (outcome === 'framework') {
+            // 框架管理中的新元素不直接寫：交給接下來的 rescan 走正常翻譯路徑。這段文字剛翻過、
+            // 還在「近期已翻」名單內，不拿掉的話 rescan 會把它濾掉，新元素停在原文
+            spaObserverSeenTexts.delete(r.originalText);
+            const visible = (added.innerText || '').trim();
+            if (visible) spaObserverSeenTexts.delete(visible);
+            frameworkSkipped++;
+          }
+          continue;
+        }
+        // 舊元素已離開 DOM，四張以元素為 key 的表一起交接，不留孤兒 entry
+        STATE.translatedHTML.delete(r.el);
+        STATE.originalText.delete(r.el);
+        STATE.originalHTML.delete(r.el);
+        STATE.originalLang?.delete?.(r.el);
+        STATE.originalFontFamily?.delete?.(r.el);
         restored++;
         break;
       }
     }
     if (restored > 0) {
       SK.sendLog('info', 'guard', `reapply on detach+reattach: ${restored} segments`);
+    }
+    if (frameworkSkipped > 0) {
+      SK.sendLog('info', 'guard', `reapply on detach+reattach: ${frameworkSkipped} framework-managed segments left to rescan`);
     }
   }
   SK._reapplyOnDetachReattach = reapplyOnDetachReattach;
@@ -1587,16 +1670,10 @@
     for (const target of targets) {
       const lastTs = _justRestoredAt.get(target);
       if (lastTs != null && now - lastTs < RESTORE_COOLDOWN_MS) continue;
-      const savedHTML = STATE.translatedHTML.get(target);
-      if (savedHTML == null) continue;
-      if (!target.isConnected) continue;
-      if (target.innerHTML === savedHTML) continue;
-      // v1.5.5 對齊 runContentGuard / testRunContentGuard：編輯模式元素不回寫——
-      // interaction blackout 只蓋得住「使用者打字引發」的 mutation，第三方 framework
-      // 背景 mutation 進到這裡會把使用者編輯內容整段蓋掉
-      if (target.getAttribute('contenteditable') === 'true') continue;
-      // AMO source review: savedHTML 來自 STATE.translatedHTML(本 extension 自存),無 user input。
-      target.innerHTML = savedHTML;
+      // 跳過條件（含編輯模式不回寫——interaction blackout 只蓋得住「使用者打字引發」的
+      // mutation，第三方 framework 背景 mutation 進到這裡會把使用者編輯內容整段蓋掉）
+      // 與每秒 sweep 共用 guardRestoreOne；這條的限頻是上面的 200ms cooldown
+      if (!guardRestoreOne(target, { capped: false })) continue;
       _justRestoredAt.set(target, now);
       restored++;
     }
@@ -1787,8 +1864,6 @@
     }
 
     SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount}`, { newUnits: newUnits.length });
-    // v1.9.28:watchdog 用 t0 計時(loading toast 顯示 30s 沒結束 → dump 診斷)
-    const _watchdog_t0 = performance.now();
     // 延後顯示 loading toast,避開「cache hit 場景 streaming fast path < 50ms 完成 silent」
     // 造成的 flash:timer 在 translateUnits 結束時 clearTimeout 取消;真送 API 通常 >
     // delay 才會 fire 顯示。
@@ -1813,7 +1888,6 @@
     // 改成只有 onProgress 真的有進度進來時才彈,沒進度進來(SW 沒回應)→
     // 完全不彈 toast → silent timeout 8s 後悄悄收場,user 體感無干擾。
     let loadingShown = false;
-    let watchdogTimer = null;
     // 簡繁本地轉換頁的 rescan 用獨立文案（不使用 AI），見 pickRescanToast 註解
     const isConvertRescan = STATE.translationContext?.provider === 'opencc-local';
     const rescanProgressText = (d, t) => (isConvertRescan
@@ -1823,19 +1897,6 @@
       if (loadingShown || isTinyRescan) return;
       loadingShown = true;
       SK.showToast('loading', rescanProgressText(d, t), { progress: d / t, startTimer: true });
-      // watchdog 在 loading toast 真的顯示後才 schedule(8s timeout 已足夠 cover,watchdog 30s 仍保留作極端 case 紀錄)
-      watchdogTimer = setTimeout(() => {
-        const diag = {
-          rescanId: spaObserverRescanCount,
-          dt: Math.round(performance.now() - _watchdog_t0),
-          prescan: typeof SK._prescanDebug === 'function' ? SK._prescanDebug() : null,
-          spa: typeof SK._spaDebug === 'function' ? SK._spaDebug() : null,
-          stateTranslating: STATE.translating,
-          hasAbort: !!STATE.abortController,
-          newUnitsSample: newUnits.slice(0, 3).map(u => (u.el?.innerText || '').trim().slice(0, 40)),
-        };
-        SK.sendLog('warn', 'spa', 'rescan watchdog: 30s no progress', diag);
-      }, 30000);
     };
     // v1.9.28:onProgress race guard。await return / catch 後 set true,後續
     // SW 殘留 STREAMING_PROGRESS message 觸發的 onProgress 不再蓋 success/error toast。
@@ -1849,6 +1910,9 @@
     // timeout → silent hide toast,不彈 error(避免假錯誤打擾);user 滑回該 viewport
     // 時下一次 SPA mutation 會重新 trigger rescan,by-text reuse 命中即可補上譯文。
     const _RESCAN_TIMEOUT_MS = 8000;
+    // 逾時 timer 留 handle，翻譯先結束（成功或失敗）時清掉——不清的話每輪 rescan 都留一個
+    // 8 秒後才觸發、結果沒人看的 timer
+    let _rescanTimeoutTimer = null;
     try {
       const { done, failures, pageUsage } = await Promise.race([
         SK.translateUnitsByProvider(newUnits, {
@@ -1862,10 +1926,12 @@
             }
           },
         }),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('SK_RESCAN_TIMEOUT')), _RESCAN_TIMEOUT_MS)),
+        new Promise((_, rej) => {
+          _rescanTimeoutTimer = setTimeout(() => rej(new Error('SK_RESCAN_TIMEOUT')), _RESCAN_TIMEOUT_MS);
+        }),
       ]);
       _progressClosed = true;
-      if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
+      clearTimeout(_rescanTimeoutTimer);
       if (!STATE.translated) return;
       if (done > 0) {
         SK.sendLog('info', 'spa', `SPA observer rescan #${spaObserverRescanCount} done`, { done, failures: failures.length });
@@ -1882,7 +1948,7 @@
       }
     } catch (err) {
       _progressClosed = true;
-      if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = null; }
+      clearTimeout(_rescanTimeoutTimer);
       if (err.message === 'SK_RESCAN_TIMEOUT') {
         // SW sleep / stream hang 兜底:silent hide,不彈 error toast(假錯誤體感差)。
         // 下一次 SPA mutation 觸發 rescan + by-text reuse 命中可補上。
@@ -1900,7 +1966,10 @@
   }
 
   // ─── 頁面離開時取消進行中的翻譯 ──────────────────────
-  window.addEventListener('beforeunload', () => {
+  // 掛 pagehide 而不是 beforeunload：beforeunload 只代表「頁面可能要離開」，點下載連結、
+  // 「要離開這個網站嗎？」選留下時都會觸發但頁面沒走——在那裡取消會把已注入的譯文整頁還原、
+  // 跳「已取消」，已送出的批次照樣計費。pagehide 是頁面真的被換掉（或進上一頁快取）才觸發
+  window.addEventListener('pagehide', () => {
     if (STATE.translating && STATE.abortController) {
       STATE.abortController.abort();
     }

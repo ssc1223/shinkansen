@@ -169,7 +169,9 @@
     const tgtEl = DRIVE.overlayTgtEl;
     const srcEl = DRIVE.overlaySrcEl;
     if (!tgtEl) return;
-    const idx = _findActiveEntryIdx();
+    // 字幕翻譯關著（選單開關 / 全域設定 / 讓位）時一律不畫譯文：entries 留著不清，重開時直接接回。
+    // 原本這裡不看開關，關掉後浮層照樣跟著播放位置顯示譯文
+    const idx = _autoTranslateEnabled ? _findActiveEntryIdx() : -1;
     if (idx === DRIVE.currentEntryIdx) return;
     DRIVE.currentEntryIdx = idx;
 
@@ -240,7 +242,6 @@
   let _ytModel = '';
   // 目標語言：Drive 頁自己從設定讀（SK.STATE.targetLanguage 要等整頁翻譯跑過才會寫入）
   let _targetLanguage = 'zh-TW';
-  const _normalizeTarget = (v) => ((typeof v === 'string' && SK.TARGET_LANGUAGES?.includes(v)) ? v : 'zh-TW');
 
   // ─── 關掉 YouTube embed player 的原生 CC ──────────────
   // 透過 IFrame Player API postMessage 'command' func='unloadModule' arg='captions'。
@@ -255,9 +256,30 @@
         JSON.stringify({ event: 'command', func: 'unloadModule', args: ['captions'] }),
         'https://youtube.googleapis.com'
       );
+      // 記下「原生字幕是我們關掉的」：關閉字幕翻譯時才知道要不要開回來
+      DRIVE.nativeCaptionsUnloaded = true;
       SK.sendLog('info', 'drive', 'sent unloadModule captions');
     } catch (e) {
       SK.sendLog('warn', 'drive', 'unloadModule captions failed', { error: e?.message || String(e) });
+    }
+  }
+
+  // ─── 關閉字幕翻譯時把原生 CC 開回來 ──────────────────
+  // 字幕翻譯一定是使用者按過 CC（原生字幕開著）才啟動，啟動時由 _disablePlayerCaptions 關掉；
+  // 所以「回到開翻譯之前的狀態」= 是我們關的就開回來，不是我們關的（還沒啟動過）就不動。
+  // loadModule 讓播放器重新載入字幕模組、重抓一次字幕；那次重抓送進來的字幕在關閉期間
+  // 由 _handleCaptionsMessage 開頭直接略過，不會又啟動翻譯。
+  function _restorePlayerCaptions() {
+    if (!DRIVE.nativeCaptionsUnloaded || !DRIVE.iframeEl?.contentWindow) return;
+    try {
+      DRIVE.iframeEl.contentWindow.postMessage(
+        JSON.stringify({ event: 'command', func: 'loadModule', args: ['captions'] }),
+        'https://youtube.googleapis.com'
+      );
+      DRIVE.nativeCaptionsUnloaded = false;
+      SK.sendLog('info', 'drive', 'sent loadModule captions (restore native CC)');
+    } catch (e) {
+      SK.sendLog('warn', 'drive', 'loadModule captions failed', { error: e?.message || String(e) });
     }
   }
 
@@ -319,7 +341,7 @@
 
     let res;
     try {
-      res = await SK.safeSendMessage({
+      res = await SK.sendSubtitleBatch({
         type: msgType,
         // 源語言給背景的字幕 prompt 用（原本不帶，背景一律當成 en）
         payload: { texts: [inputJson], glossary: null, sourceLanguage: DRIVE.captionLang || 'en' },
@@ -396,7 +418,7 @@
 
     let res;
     try {
-      res = await SK.safeSendMessage({
+      res = await SK.sendSubtitleBatch({
         type: 'TRANSLATE_DRIVE_BATCH_GOOGLE',
         payload: { texts, glossary: null },
       });
@@ -610,7 +632,45 @@
   // 暴露給 spec 用（drive captions pipeline regression：重入 guard / entry 對齊 / engine latch）
   SK._driveHandleCaptionsMessage = _handleCaptionsMessage;
   SK._driveSetEngine = (v) => { _engine = _normalizeDriveEngine(v); };
-  SK._driveSetAutoTranslate = (v) => { _autoTranslateEnabled = !_stoodDown && v !== false; };
+  // 本分頁字幕翻譯開關的單一入口（規則與 X 共用，見 content-ns.js SK.createSubtitleTabSwitch）。
+  // 三個來源共用：全域設定變更（storage.onChanged）、工具列圖示選單（SET_TAB_SUBTITLE）、
+  // regression spec。原本三處各自直接改旗標：關掉時浮層不會收、翻到一半關掉再開時剩下的批次
+  // 沒人接手。
+  const _tabSwitch = SK.createSubtitleTabSwitch({
+    read: () => _autoTranslateEnabled,
+    write: (v) => { _autoTranslateEnabled = v; },
+    isStoodDown: () => _stoodDown,
+    // currentEntryIdx = -2 讓下一幀 _renderActiveCue 必走完整路徑：
+    // 關 → 清掉畫面上的譯文、把播放器原生字幕還回去；開 → 立刻畫回目前這句、接著翻
+    onEnabled: () => { DRIVE.currentEntryIdx = -2; _resumePendingBatches(); },
+    onDisabled: () => { DRIVE.currentEntryIdx = -2; _restorePlayerCaptions(); },
+    onToggled: (source) => {
+      SK.sendLog('info', 'drive',
+        source === 'tab' ? 'autoTranslate toggled for this tab' : 'autoTranslate setting changed',
+        { enabled: _autoTranslateEnabled });
+    },
+  });
+  // 回傳是否有變動
+  function _setAutoTranslate(enabled) { return _tabSwitch.set(enabled); }
+
+  // 重開時接著翻：關閉當下還沒派出去的批次停在 pending（shouldStop 擋下），失敗的批次也一併重試。
+  // 只接「目前這條字幕軌」的批次狀態——換軌 / 判定不需翻 / 讓位都會讓 runId 往前，舊狀態不可再跑。
+  // 還有一輪在跑（關掉後馬上重開、在途批次還沒回來）時不另起一輪：那一輪的 worker 回來後
+  // 看到開關已開會自己繼續取下一批
+  function _resumePendingBatches() {
+    const st = DRIVE._batchState;
+    if (!st || DRIVE._batchRunId !== DRIVE.runId || DRIVE._batchRunning) return;
+    // 關閉期間使用者若重按過 CC，播放器原生字幕會是開著的；譯文浮層要接回來，原生字幕再關一次
+    _disablePlayerCaptions();
+    SK.ASR.reviveFailedBatches(st, { resetAttempts: true });
+    if (!st.some(b => b.status === 'pending')) return;
+    SK.sendLog('info', 'drive', 'autoTranslate re-enabled — resuming pending batches', { batches: SK.ASR.summarizeBatchState(st) });
+    _runPendingBatches(DRIVE._lastCaptionsFp).catch(err => {
+      SK.sendLog('warn', 'drive', 'resume pending batches exception', { error: err?.message || String(err) });
+    });
+  }
+
+  SK._driveSetAutoTranslate = (v) => _setAutoTranslate(v !== false);
   // 讓位給同頁另一份較高版 Shinkansen（content-ns.js _instanceStandDown 呼叫）：停掉進行中的批次
   //（runId +1 讓回來的結果被丟棄）、清掉已畫的譯文；之後設定變更 / 選單開關都不再重新啟用
   let _stoodDown = false;
@@ -622,7 +682,7 @@
     DRIVE.currentEntryIdx = -2;
     try { _renderActiveCue(); } catch (_) { /* overlay 尚未建立 */ }
   };
-  SK._driveSetTargetLanguage = (v) => { _targetLanguage = _normalizeTarget(v); };
+  SK._driveSetTargetLanguage = (v) => { _targetLanguage = SK.resolveTargetLanguage(v); };
 
   // ─── Runtime gate ───────────────────────────────────
   // 只在 Drive viewer top frame 啟動實際 runtime(message listener / batch 翻譯 / iframe 偵測)。
@@ -631,52 +691,37 @@
   if (!location.pathname.startsWith('/file/')) return;
   if (window.top !== window) return;
 
-  // ─── ytSubtitle 設定載入（pipeline state 定義在 gate 前，這裡只做 runtime 接線）──
-  (async () => {
-    try {
-      // v2.0.85:字幕雙語對照與整頁「顯示模式」合併——bilingualMode 唯一來源是
-      // displayMode === 'dual'(舊 ytSubtitle.bilingualMode 殘留 key 忽略)
-      const { ytSubtitle = {}, displayMode, targetLanguage } = await browser.storage.sync.get(['ytSubtitle', 'displayMode', 'targetLanguage']);
-      _targetLanguage = _normalizeTarget(targetLanguage);
-      _autoTranslateEnabled = !_stoodDown && ytSubtitle.autoTranslate !== false;
-      _engine = _normalizeDriveEngine(ytSubtitle.engine);
-      _ytModel = ytSubtitle.model || '';
-      DRIVE.bilingualMode = displayMode === 'dual';
+  // ─── ytSubtitle 設定載入 / 變更、工具列圖示選單的本分頁開關 ──
+  // pipeline state 定義在 gate 前，這裡只做 runtime 接線；「哪些變更要套到本分頁開關」的規則在
+  // SK.createSubtitleTabSwitch（與 X 共用），這裡只給 Drive 特有的部分
+  _tabSwitch.wire({
+    onTargetLanguage: (v) => { _targetLanguage = SK.resolveTargetLanguage(v); },
+    onSubtitleSettings: (v, { initial }) => {
+      const nextEngine = _normalizeDriveEngine(v.engine);
+      if (nextEngine !== _engine) {
+        _engine = nextEngine;
+        if (!initial) SK.sendLog('info', 'drive', 'engine setting changed', { engine: nextEngine });
+      }
+      _ytModel = v.model || '';
+    },
+    // v2.0.85:字幕雙語對照與整頁「顯示模式」合併——bilingualMode 唯一來源是
+    // displayMode === 'dual'(舊 ytSubtitle.bilingualMode 殘留 key 忽略)
+    onDisplayMode: (isDual, { initial }) => {
+      if (isDual === DRIVE.bilingualMode) return;
+      DRIVE.bilingualMode = isDual;
+      if (initial) return;
+      // v1.8.54:雙語/純中文都走 overlay(native CC 一律關),切換時不再 loadModule/unloadModule;
+      //         只把 currentEntryIdx 設成 sentinel,下一幀 _renderActiveCue 重 commit src/tgt。
+      DRIVE.currentEntryIdx = -2;
+      SK.sendLog('info', 'drive', 'bilingualMode toggled live (displayMode)', { bilingual: isDual });
+    },
+    onLoaded: () => {
       SK.sendLog('info', 'drive', 'settings loaded (from ytSubtitle)', {
         autoTranslate: _autoTranslateEnabled,
         engine: _engine,
         bilingual: DRIVE.bilingualMode,
       });
-    } catch { /* 維持預設 */ }
-  })();
-  browser.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'sync') return;
-    if (changes.targetLanguage) _targetLanguage = _normalizeTarget(changes.targetLanguage.newValue);
-    if (changes.ytSubtitle) {
-      const newVal = changes.ytSubtitle.newValue || {};
-      const nextEnabled = !_stoodDown && newVal.autoTranslate !== false;
-      if (nextEnabled !== _autoTranslateEnabled) {
-        _autoTranslateEnabled = nextEnabled;
-        SK.sendLog('info', 'drive', 'autoTranslate setting changed', { enabled: nextEnabled });
-      }
-      const nextEngine = _normalizeDriveEngine(newVal.engine);
-      if (nextEngine !== _engine) {
-        _engine = nextEngine;
-        SK.sendLog('info', 'drive', 'engine setting changed', { engine: nextEngine });
-      }
-      _ytModel = newVal.model || '';
-    }
-    // v2.0.85:bilingual 即時切換改監聽 displayMode(與 content-youtube.js 同款導出)
-    if (changes.displayMode) {
-      const nextBilingual = changes.displayMode.newValue === 'dual';
-      if (nextBilingual !== DRIVE.bilingualMode) {
-        DRIVE.bilingualMode = nextBilingual;
-        // v1.8.54:雙語/純中文都走 overlay(native CC 一律關),切換時不再 loadModule/unloadModule;
-        //         只把 currentEntryIdx 設成 sentinel,下一幀 _renderActiveCue 重 commit src/tgt。
-        DRIVE.currentEntryIdx = -2;
-        SK.sendLog('info', 'drive', 'bilingualMode toggled live (displayMode)', { bilingual: nextBilingual });
-      }
-    }
+    },
   });
 
   function _findPlayerIframe() {
@@ -809,8 +854,9 @@
   // 頁捲動,所以維持 per-frame。但 v1.10.39(code review 2026-06-09 M2)補兩道收斂:
   //   1. orphan content script(extension reload)→ 自我停止,避免空轉耗電(同 M1 / safeSendMessage 偵測法)
   //   2. 防重複啟動(_init 萬一被呼叫多次也只跑一條 loop)
-  // 註:不在 _autoTranslateEnabled=false 時暫停——暫停後需可靠的 resume 觸發,風險高於
-  //     收益(Drive 是 niche 路徑),故只收斂「永遠回不來」的 orphan 情境。
+  // 註:不在 _autoTranslateEnabled=false 時暫停 loop——暫停後需可靠的 resume 觸發,風險高於
+  //     收益(Drive 是 niche 路徑),故只收斂「永遠回不來」的 orphan 情境。關閉期間 loop 照跑,
+  //     由 _renderActiveCue 自己不畫譯文。
   function _startRenderLoop() {
     if (DRIVE.renderLoopRunning) return; // 已在跑,不重複啟動
     DRIVE.renderLoopRunning = true;
@@ -827,22 +873,7 @@
     DRIVE.renderLoopId = requestAnimationFrame(loop);
   }
 
-  // 工具列圖示選單 ↔ 本分頁的字幕翻譯開關（與 content-x.js 同訊息型別、同語意：
-  // 只影響當前分頁、不寫 storage；GET 讓選單顯示本分頁實際狀態）
-  browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (message?.type === 'GET_TAB_SUBTITLE') {
-      sendResponse({ enabled: _autoTranslateEnabled });
-      return;
-    }
-    if (message?.type === 'SET_TAB_SUBTITLE') {
-      const next = !_stoodDown && !!message.payload?.enabled;
-      if (next !== _autoTranslateEnabled) {
-        _autoTranslateEnabled = next;
-        SK.sendLog('info', 'drive', 'autoTranslate toggled for this tab', { enabled: next });
-      }
-      sendResponse({ enabled: _autoTranslateEnabled });
-    }
-  });
+  // 工具列圖示選單 ↔ 本分頁字幕翻譯開關的訊息（GET / SET_TAB_SUBTITLE）由上方 _tabSwitch.wire 接
 
   browser.runtime.onMessage.addListener((message) => {
     if (message?.type !== 'DRIVE_ASR_CAPTIONS') return;

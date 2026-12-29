@@ -2,7 +2,7 @@
 // v1.0.4: 改為 ES module，從 lib/ 匯入共用常數與工具函式，消除重複程式碼。
 
 import { browser } from '../lib/compat.js';
-import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, DEFAULT_GLOSSARY_PROMPT, DEFAULT_SUBTITLE_SYSTEM_PROMPT, DEFAULT_FORBIDDEN_TERMS, isLegacyDefaultForbiddenTerms, TARGET_LANGUAGES, UI_LANGUAGES, getEffectiveSystemPrompt, getEffectiveSubtitleSystemPrompt, getEffectiveGlossaryPrompt, isPromptUnchangedFromDefault, isPromptUnchangedFromAnyTargetDefault, LOCAL_SETTINGS_KEYS, migrateLargeKeysToLocalIfNeeded, overlayLocalSettings, splitSettingsPatch } from '../lib/storage.js';
+import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, DEFAULT_GLOSSARY_PROMPT, DEFAULT_SUBTITLE_SYSTEM_PROMPT, DEFAULT_FORBIDDEN_TERMS, isLegacyDefaultForbiddenTerms, TARGET_LANGUAGES, UI_LANGUAGES, getEffectiveSystemPrompt, getEffectiveSubtitleSystemPrompt, getEffectiveGlossaryPrompt, isPromptUnchangedFromDefault, isPromptUnchangedFromAnyTargetDefault, LOCAL_SETTINGS_KEYS, migrateLargeKeysToLocalIfNeeded, overlayLocalSettings, splitSettingsPatch, syncStore, stripChunkMarker } from '../lib/storage.js';
 import { formatTokens, formatUSD, formatMoney, parseUserNum, buildUsageCsvFilename, formatYmdHms, resolveDisplayCurrency } from '../lib/format.js';
 import { sanitizeImport as sanitizeImportImpl, importChangesCustomProviderOrigin, mergeImportOverCurrent, isDifferentOrigin, IMPORT_MERGE_KEYS, SETTINGS_SYNC_KEYS, buildSyncSettings, parseSyncSettings } from './import-sanitize.js';
 import { isWorthNotifying, buildUpdateDownloadUrl } from '../lib/update-check.js'; // v1.6.5
@@ -84,6 +84,7 @@ const MODEL_OVERRIDE_FIELDS = [
   { model: 'gemini-3.5-flash-lite', input: 'override-lite35-input', output: 'override-lite35-output', discount: 'override-lite35-discount' },
   { model: 'gemini-3-flash-preview', input: 'override-flash-input', output: 'override-flash-output',  discount: 'override-flash-discount' },
   { model: 'gemini-3.8-flash',      input: 'override-flash38-input', output: 'override-flash38-output', discount: 'override-flash38-discount' },
+  { model: 'gemini-helium',         input: 'override-helium-input',  output: 'override-helium-output',  discount: 'override-helium-discount' },
 ];
 
 // 翻譯目標語言已從 options 搬到 popup(v1.9.16),options 不再有 #targetLanguage
@@ -97,12 +98,19 @@ let _currentTargetLang = DEFAULT_SETTINGS.targetLanguage;
 let _uiLangChangeSubscribed = false;
 
 async function load() {
-  const saved = await browser.storage.sync.get(null);
+  // syncStore：分段存的長 Prompt 已接回（lib/storage.js「長 Prompt 分段存」）
+  const saved = await syncStore.get(null);
   // 固定術語表 / 禁用詞存 local（批次 6）：sync 殘留先搬，再以 local 覆蓋
   await migrateLargeKeysToLocalIfNeeded(saved);
   await overlayLocalSettings(saved);
   // v0.62 起：apiKey 改存 browser.storage.local，不跟 Google 帳號同步
-  const { apiKey: localApiKey = '' } = await browser.storage.local.get('apiKey');
+  // 只存 local 的項目這裡一次讀齊，load() 後面各段（Instapaper token、自訂模型金鑰 /
+  // headers、更新提示、存檔 baseline）共用這一份，不各自再讀一次
+  const localSaved = await browser.storage.local.get([
+    'apiKey', 'customProviderApiKey', 'customProviderHeaders', 'instapaperToken', 'updateAvailable',
+    ...LOCAL_SETTINGS_KEYS,
+  ]);
+  const { apiKey: localApiKey = '' } = localSaved;
   const s = {
     ...DEFAULTS,
     ...saved,
@@ -228,7 +236,7 @@ async function load() {
   // token 在 storage.local（2026-09-11 起，見 storage.js migrateInstapaperTokenIfNeeded）；
   // username 仍在 sync。合併後交給 render 判「已連結」
   try {
-    const { instapaperToken } = await browser.storage.local.get('instapaperToken');
+    const { instapaperToken } = localSaved;
     renderInstapaperLinkState({ instapaperToken, instapaperUsername: saved.instapaperUsername });
   } catch { renderInstapaperLinkState({}); }
 
@@ -311,10 +319,10 @@ async function load() {
   // 強化段序號標記。舊使用者升級後 undefined,等同預設 true(對齊 storage.js DEFAULTS)
   if ($('cp-strong-seg-marker')) $('cp-strong-seg-marker').checked = cp.useStrongSegMarker !== false;
   // 從 storage.local 讀 customProviderApiKey
-  const { customProviderApiKey = '' } = await browser.storage.local.get('customProviderApiKey');
+  const { customProviderApiKey = '' } = localSaved;
   $('cp-apiKey').value = customProviderApiKey;
   // 自訂 headers 同樣只存 local（值可能含機密，issue #78）
-  const { customProviderHeaders = '' } = await browser.storage.local.get('customProviderHeaders');
+  const { customProviderHeaders = '' } = localSaved;
   if ($('cp-extra-headers-json')) $('cp-extra-headers-json').value = typeof customProviderHeaders === 'string' ? customProviderHeaders : '';
 
   // v1.2.11: YouTube 字幕設定
@@ -417,7 +425,7 @@ async function load() {
     // 見 lib/distribution.js)。defense in depth — storage 殘留也不錯顯。
     const disableUpdateNotice = s.disableUpdateNotice === true || IS_MAS_BUILD;
     if (!disableUpdateNotice) {
-      const { updateAvailable } = await browser.storage.local.get('updateAvailable');
+      const { updateAvailable } = localSaved;
       const manifest = browser.runtime.getManifest();
       // v1.6.5: belt-and-suspenders — 必須 storage.version 真的 > current 才顯示
       if (updateAvailable && updateAvailable.version && updateAvailable.releaseUrl
@@ -465,6 +473,9 @@ async function load() {
     });
     }
   }
+  // 表單全部填好（含介面語言相關的動態字串）後，記下這一刻的表單當存檔 baseline：
+  // 之後自動存檔只寫跟這份不同的項目（見 _captureSaveBaseline）
+  _captureSaveBaseline(saved, localSaved);
 }
 
 // P2 helper: SK.t shortcut for dynamic strings
@@ -1081,14 +1092,18 @@ async function save() {
   }
 }
 
-async function _saveImpl() {
-  // v0.62 起：apiKey 單獨寫到 browser.storage.local，不進 sync
-  const apiKeyValue = $('apiKey').value.trim();
-  await browser.storage.local.set({ apiKey: apiKeyValue });
-  // v1.6.15: 讀回現存的 geminiConfig.model 不從 UI 取（全域 dropdown 已移除）。
+// 把表單現況組成要存的內容。**必須保持同步（不可 await）**：關頁（pagehide）當下只有
+// 「同一個同步區段內發出去的 storage 呼叫」送得出去，中間只要等一次 storage 往返，後面的
+// 寫入就全丟（2026-12-24 code review L-1）。
+// @param {object} existing  storage.sync 內「表單沒有對應欄位」的現值來源（geminiConfig 的
+//   model / topP / topK、pricing、ytSubtitle 由工具列圖示選單管的欄位）。由 _syncExisting
+//   提供（load 時讀入、storage.onChanged 持續更新），不在存檔當下才讀
+// @returns {{ settings: object, secrets: object }}  settings = sync + 大項（local）設定，
+//   禁用詞表等於當前 target 預設時不含 forbiddenTerms；secrets = 只存 local 的三把憑證
+function _buildSettingsFromForm(existing) {
+  // v1.6.15: geminiConfig.model 不從 UI 取（全域 dropdown 已移除），沿用現存值。
   // 保留 storage 欄位避免 migration，且 testGeminiKey 已改走「主要預設」的 model。
-  // v1.6.16: 同樣讀回 settings.pricing（後備路徑單價 UI 也移除了）。
-  const existing = await browser.storage.sync.get(['geminiConfig', 'pricing', 'ytSubtitle']);
+  // v1.6.16: 同樣沿用現存的 settings.pricing（後備路徑單價 UI 也移除了）。
   const existingModel = existing.geminiConfig?.model || DEFAULTS.geminiConfig.model;
   // v1.9.16:targetLanguage 已搬到 popup,由 popup 的 change handler 直接寫 storage,
   // options「儲存設定」不寫此欄位避免回灌 stale 值(使用者在 options 開著時於 popup 改 target,
@@ -1332,20 +1347,204 @@ async function _saveImpl() {
   // 其他 target=空表)就不寫 key，並回收既有物化殘留 —— 否則任一 autosave 都會把預設
   // 寫死進 storage.sync，擊穿 getSettings「未寫入才依 target 給預設」設計(使用者吃不到
   // 預設表更新、切 target 後 prompt 仍帶舊 target 的替換規則)。zh-TW 空表(刻意停用)照寫。
+  //（不寫 key 的實際動作 = _collectSaveEntries 把它記成「移除」，有變動時才真的 remove）
   if (isForbiddenTermsDefaultFor(settings.forbiddenTerms, _currentTargetLang, DEFAULT_FORBIDDEN_TERMS)) {
     delete settings.forbiddenTerms;
-    await browser.storage.local.remove('forbiddenTerms');
-    await browser.storage.sync.remove('forbiddenTerms'); // 舊版殘留
   }
-  // v1.5.7: customProvider.apiKey 走 storage.local（與主 apiKey 同樣設計），先抽出再寫 sync
-  const cpApiKeyValue = ($('cp-apiKey').value || '').trim();
+  // v0.62 起 apiKey、v1.5.7 起 customProvider.apiKey 走 storage.local，不進 sync；
   // 自訂 headers 比照 apiKey 走 local（不進 sync / 匯出檔）
-  const cpHeadersValue = ($('cp-extra-headers-json')?.value || '').trim();
-  await browser.storage.local.set({ customProviderApiKey: cpApiKeyValue, customProviderHeaders: cpHeadersValue });
+  const secrets = {
+    apiKey: $('apiKey').value.trim(),
+    customProviderApiKey: ($('cp-apiKey').value || '').trim(),
+    customProviderHeaders: ($('cp-extra-headers-json')?.value || '').trim(),
+  };
+  return { settings, secrets };
+}
+
+// ─── 存檔只寫差異（2026-12-24 code review L-T1 / L-1 / L-2）────────────────
+// 原本每次自動存檔都是「讀 storage → 組整份表單 → 五個以上循序 await 寫回」：
+//   L-1 關頁當下只有第一個呼叫送得出去（實測只寫進 apiKey，表單其餘變更全丟）
+//   L-2 整份一次 sync.set，任一項超過單項上限（8KB）→ 整包被拒，所有欄位都存不進
+// 現在：load() 結束時記下「表單當時的樣子」（_saveBaseline），存檔時只挑跟那份不同的
+// 項目，同一個同步區段內發出 local / sync 各一次寫入；寫成功的項目才推進 baseline，
+// 失敗的留著下次再試。
+//
+// 兩份內容的分工：
+//   - 「有沒有變」看 form-only 內容（existing 給空物件組出來的），不受別處寫入 storage 影響
+//   - 「寫什麼」用 _syncExisting（storage 現值）組出來的內容，保住表單沒有的欄位
+const _REMOVE = '\u0000remove'; // 特殊標記：這一項要從 storage 移除（JSON.stringify 不會產生這個字串）
+/** @type {Map<string, string>|null} id（`area:key`）→ form-only 內容的 JSON；null = load 還沒跑完 */
+let _saveBaseline = null;
+/** storage.sync 內表單沒有對應欄位的現值來源（見 _buildSettingsFromForm 的 existing） */
+let _syncExisting = {};
+const _SYNC_EXISTING_KEYS = ['geminiConfig', 'pricing', 'ytSubtitle'];
+/** 單獨寫入仍被拒（超過單項上限）的項目：id → 被拒當下的內容 JSON。內容沒變就不再重送 */
+const _tooLargeEntries = new Map();
+
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'sync') return;
+  for (const k of _SYNC_EXISTING_KEYS) {
+    if (!changes[k]) continue;
+    if (changes[k].newValue === undefined) delete _syncExisting[k];
+    else _syncExisting[k] = stripChunkMarker(changes[k].newValue);
+  }
+});
+
+/** 表單現況 → 一筆一項的清單（id → { area, key, value | remove, json }） */
+function _collectSaveEntries(existing) {
+  const { settings, secrets } = _buildSettingsFromForm(existing);
   // 固定術語表 / 禁用詞走 local（避開 sync 每 key 8KB 上限，批次 6）；其餘 sync
   const { syncPart, localPart } = splitSettingsPatch(settings);
-  if (Object.keys(localPart).length > 0) await browser.storage.local.set(localPart);
-  await browser.storage.sync.set(syncPart);
+  const entries = new Map();
+  const put = (area, key, value) => entries.set(`${area}:${key}`, { area, key, value, json: JSON.stringify(value) });
+  for (const [k, v] of Object.entries(syncPart)) put('sync', k, v);
+  for (const [k, v] of Object.entries(localPart)) put('local', k, v);
+  for (const [k, v] of Object.entries(secrets)) put('local', k, v);
+  // 禁用詞表未客製 → 不物化：記成「移除」（local 現行位置 + sync 舊版殘留）
+  if (!entries.has('local:forbiddenTerms')) {
+    entries.set('local:forbiddenTerms', { area: 'local', key: 'forbiddenTerms', remove: true, json: _REMOVE });
+  }
+  return entries;
+}
+
+/**
+ * load() 結束時呼叫：記下表單現況當 baseline。
+ * 例外——storage 已有這一項、但內容跟「表單會寫回去的」不一樣（舊版留下的超出範圍數值、
+ * 已下架的模型、等於預設卻被寫死的禁用詞表…）：不記進 baseline，下一次自動存檔照舊把
+ * 整理過的值寫回去（跟改版前「任何一次存檔都會順手整理」一致）。storage 沒有的項目
+ * 則不會只因為開了設定頁就被寫入預設值。
+ * @param {object} syncSaved   storage.sync 全部內容（load 讀到的）
+ * @param {object} localSaved  storage.local 內由本表單管的項目
+ */
+function _captureSaveBaseline(syncSaved, localSaved) {
+  _syncExisting = {};
+  for (const k of _SYNC_EXISTING_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(syncSaved, k)) _syncExisting[k] = syncSaved[k];
+  }
+  _tooLargeEntries.clear();
+  const formOnly = _collectSaveEntries({});
+  const wouldWrite = _collectSaveEntries(_syncExisting);
+  const baseline = new Map();
+  for (const [id, e] of formOnly) {
+    const stored = e.area === 'sync' ? syncSaved : localSaved;
+    const w = wouldWrite.get(id);
+    if (Object.prototype.hasOwnProperty.call(stored, e.key)
+        && (w.remove || JSON.stringify(stored[e.key]) !== w.json)) continue;
+    baseline.set(id, e.json);
+  }
+  _saveBaseline = baseline;
+}
+
+/** 這一刻有哪些項目該寫（同步）。回傳 [{ id, area, key, value | remove, json, formJson }] */
+function _computePendingWrites() {
+  if (!_saveBaseline) return [];
+  const formOnly = _collectSaveEntries({});
+  const full = _collectSaveEntries(_syncExisting);
+  const out = [];
+  for (const [id, f] of formOnly) {
+    if (_saveBaseline.get(id) === f.json) continue;
+    const e = full.get(id);
+    // 上次單獨寫入就被拒、內容也沒再改 → 重送只會再被拒一次，不送（訊息照樣顯示）
+    if (_tooLargeEntries.get(id) === e.json) continue;
+    out.push({ ...e, id, formJson: f.json });
+  }
+  return out;
+}
+
+/**
+ * 把 pending 項目發出去。**所有 storage 呼叫都在第一個 await 之前發出**（local 一次 set、
+ * sync 一次 set，加上有需要才有的 remove），關頁當下呼叫也送得出去。
+ * 回傳的 promise 在全部落定後 resolve 成 { failed: [{ entry, error }] }，不 reject。
+ */
+function _issueWrites(pending) {
+  const localSet = {}, syncSet = {}, localRemove = [];
+  for (const e of pending) {
+    if (e.remove) localRemove.push(e.key);
+    else if (e.area === 'local') localSet[e.key] = e.value;
+    else syncSet[e.key] = e.value;
+  }
+  const settle = (fn) => { try { return Promise.resolve(fn()).then(() => null, (err) => err || new Error('unknown')); } catch (err) { return Promise.resolve(err); } };
+  const none = Promise.resolve(null);
+  const pLocalSet = Object.keys(localSet).length ? settle(() => browser.storage.local.set(localSet)) : none;
+  const pLocalRemove = localRemove.length
+    ? settle(() => Promise.all([browser.storage.local.remove(localRemove), browser.storage.sync.remove(localRemove)]))
+    : none;
+  const syncKeys = Object.keys(syncSet);
+  const pSyncSet = syncKeys.length ? settle(() => syncStore.set(syncSet)) : none;
+
+  return (async () => {
+    const [errLocalSet, errLocalRemove, errSyncSet] = await Promise.all([pLocalSet, pLocalRemove, pSyncSet]);
+    const failed = [];
+    const done = (e) => {
+      _saveBaseline?.set(e.id, e.formJson);
+      _tooLargeEntries.delete(e.id);
+      if (e.area === 'sync' && _SYNC_EXISTING_KEYS.includes(e.key)) _syncExisting[e.key] = e.value;
+    };
+    const syncEntries = [];
+    for (const e of pending) {
+      if (e.remove) { if (errLocalRemove) failed.push({ entry: e, error: errLocalRemove }); else done(e); }
+      else if (e.area === 'local') { if (errLocalSet) failed.push({ entry: e, error: errLocalSet }); else done(e); }
+      else syncEntries.push(e);
+    }
+    if (!errSyncSet) {
+      syncEntries.forEach(done);
+    } else if (syncEntries.length === 1) {
+      failed.push({ entry: syncEntries[0], error: errSyncSet });
+    } else {
+      // sync.set 是整包成敗：一項超過單項上限，同一包的其他項目也跟著存不進（L-2）。
+      // 逐項重送，把存得進的先存好，只留下真正有問題的那一項回報——哪一項過不了由瀏覽器
+      // 自己判定，不自己算位元組（各瀏覽器計算方式不同）
+      for (const e of syncEntries) {
+        const err = await settle(() => syncStore.set({ [e.key]: e.value }));
+        if (err) failed.push({ entry: e, error: err }); else done(e);
+      }
+    }
+    for (const f of failed) {
+      if (f.entry.area === 'sync' && _isPerItemQuotaError(f.error, f.entry)) _tooLargeEntries.set(f.entry.id, f.entry.json);
+    }
+    return { failed };
+  })();
+}
+
+// 「這一項單獨寫也被拒」是不是因為超過 storage.sync 單項上限。錯誤訊息點名單項上限就算；
+// 訊息只講配額（各瀏覽器措辭不同，寫入頻率上限也叫配額）時，再看內容是否真的接近上限
+function _isPerItemQuotaError(err, entry) {
+  const msg = String(err?.message || err || '');
+  if (/PER_ITEM/i.test(msg)) return true;
+  if (!/quota/i.test(msg)) return false;
+  const limit = Number(browser.storage.sync.QUOTA_BYTES_PER_ITEM) || 8192;
+  const bytes = new TextEncoder().encode(entry.key + entry.json).length;
+  return bytes > limit * 0.85;
+}
+
+// 超過單項上限的項目 → 給使用者看的位置（分頁名 › 欄位名；每一項裡長度不設限的就是這個欄位）
+const _TOO_LARGE_FIELD_LABELS = {
+  geminiConfig: ['options.tab.gemini', 'options.gemini.params.systemPromptLabel'],
+  glossary: ['options.tab.glossary', 'options.glossary.auto.promptLabel'],
+  ytSubtitle: ['options.tab.youtube', 'options.yt.prompt.advSummary'],
+  customProvider: ['options.tab.customProvider', 'options.cp.systemPromptLabel'],
+  domainRules: ['options.tab.settings', 'options.domain.heading'],
+};
+function _tooLargeMessage() {
+  const names = [..._tooLargeEntries.keys()].map((id) => {
+    const key = id.slice(id.indexOf(':') + 1);
+    const label = _TOO_LARGE_FIELD_LABELS[key];
+    return label ? `${_t(label[0])} › ${_t(label[1])}` : key;
+  });
+  return _t('options.action.saveTooLarge', { fields: names.join(' / ') });
+}
+
+async function _saveImpl() {
+  // load() 還沒跑完（表單還沒填好）就有變更進來：晚一點再存，不拿半填的表單去寫
+  if (!_saveBaseline) { scheduleAutoSave(); return; }
+  const { failed } = await _issueWrites(_computePendingWrites());
+  const other = failed.find((f) => !_tooLargeEntries.has(f.entry.id));
+  if (other) throw other.error;
+  if (_tooLargeEntries.size > 0) {
+    // 其他項目都已存好，只有太長的這幾項沒存——紅條留著並指名欄位，縮短後會自動再存
+    showSaveBar('dirty', _tooLargeMessage());
+    return;
+  }
   // 顯示綠色「已自動儲存」提示條（手動儲存按鈕已移除，改自動存檔）
   showSaveBar('saved', _t('options.action.savedBar'));
 }
@@ -1563,12 +1762,20 @@ function isForbiddenTermsDefaultFor(terms, tl, defaults) {
   return true;
 }
 
-function _syncForbiddenTermsToTarget(newTl, oldTl) {
+async function _syncForbiddenTermsToTarget(newTl, oldTl) {
   // 切換當下表格內容還對應舊 target,「未客製」必須以舊 target 的預設判斷
   //(否則 en→zh-TW 時空表會被誤判成「zh-TW 刻意停用」而不給預設)
   if (!isForbiddenTermsDefaultFor(forbiddenTerms, oldTl, DEFAULT_FORBIDDEN_TERMS)) return; // 已客製化不動
-  forbiddenTerms = newTl === 'zh-TW' ? DEFAULT_FORBIDDEN_TERMS.map(t => ({ ...t })) : [];
+  // 清單可能跟目標語言一起被寫入（匯入、套用伺服器的設定、復原、另一個設定頁），表格還是舊的：
+  // 能不能刪要看 storage 現值，不能只看表格。寫入端一律先寫清單再寫目標語言，這裡讀到的就是新值
+  const { forbiddenTerms: stored } = await browser.storage.local.get('forbiddenTerms');
+  if (newTl !== _currentTargetLang) return; // 等待期間又換了語言，由後面那次處理
+  const customized = Array.isArray(stored) && !isLegacyDefaultForbiddenTerms(stored)
+    && !isForbiddenTermsDefaultFor(stored, newTl, DEFAULT_FORBIDDEN_TERMS);
+  if (customized) forbiddenTerms = stored;
+  else forbiddenTerms = newTl === 'zh-TW' ? DEFAULT_FORBIDDEN_TERMS.map(t => ({ ...t })) : [];
   renderForbiddenTermsTable();
+  if (customized) return;
   // 未客製 → storage 不該殘留 key：回收既有物化殘留 + 修「listener 只改 UI 不寫
   // storage」的 desync，讓 getSettings「未寫入才依 target 給預設」立即恢復生效
   browser.storage.local.remove('forbiddenTerms');
@@ -1707,13 +1914,16 @@ function scheduleAutoSave() {
   _autoSaveTimer = setTimeout(() => { _autoSaveTimer = null; save(); }, 600);
 }
 // 2026-09-11 code review §3.7-3：改完欄位立刻關頁 / 切走（600ms debounce 還沒到）
-// 原本整筆變更丟掉。pagehide 時把 pending 的 debounce 立即 flush；storage 寫入是
-// 非同步但 pagehide 後仍能送出（chrome.storage 呼叫在 unload 前 enqueue 即送達）。
+// 原本整筆變更丟掉。pagehide 時把還沒寫的變更立刻發出去。
+// 2026-12-24 L-1：關頁當下只有「handler 這個同步區段內發出的 storage 呼叫」送得出去，
+// 所以不走 save()（它在進行中的存檔後面排隊、又要等寫入結果），直接同步算出差異並發出；
+// 寫入結果等不到也無妨。進行中的那次存檔還沒推進 baseline，這裡會把同一批連同更新的
+// 變更再發一次，後發的蓋掉先發的，結果是最新表單
 window.addEventListener('pagehide', () => {
-  if (!_autoSaveTimer) return;
-  clearTimeout(_autoSaveTimer);
-  _autoSaveTimer = null;
-  save();
+  if (!_autoSaveTimer && !_saveInFlight) return;
+  if (_autoSaveTimer) { clearTimeout(_autoSaveTimer); _autoSaveTimer = null; }
+  _savePending = false;
+  try { _issueWrites(_computePendingWrites()); } catch { /* 關頁中，無處回報 */ }
 });
 // 「回復預設」/「匯入」這類整批改寫 storage 的動作開始前呼叫：取消還沒發出的自動存檔、
 // 等進行中的那一次寫完。不這樣做，改完欄位 600ms 內按回復預設 / 匯入，稍後才跑的自動存檔
@@ -2033,7 +2243,7 @@ $('reset-defaults').addEventListener('click', async () => {
   // 原端點若是別的主機，那把金鑰留著就會被送到預設主機 → 一併清掉並告知；
   // 端點本來就在預設主機（同 origin）則保留
   const defaultCpBaseUrl = DEFAULT_SETTINGS.customProvider.baseUrl;
-  const { customProvider: cpBeforeReset } = await browser.storage.sync.get('customProvider');
+  const { customProvider: cpBeforeReset } = await syncStore.get('customProvider');
   const cpBaseUrlBeforeReset = (cpBeforeReset && typeof cpBeforeReset.baseUrl === 'string')
     ? cpBeforeReset.baseUrl : defaultCpBaseUrl;
   let cpKeyCleared = false;
@@ -2056,7 +2266,7 @@ $('reset-defaults').addEventListener('click', async () => {
 // v0.88: 舊的 view-logs 按鈕已移除，Log 改為獨立分頁
 
 $('export-settings').addEventListener('click', async () => {
-  const all = await browser.storage.sync.get(null);
+  const all = await syncStore.get(null);
   // 固定術語表 / 禁用詞存 local（批次 6），備份檔仍要含
   await overlayLocalSettings(all);
   // apiKey 不納入匯出（apiKey 本來就存在 local 不在 sync，defensive 再 delete 一次）
@@ -2074,6 +2284,26 @@ $('export-settings').addEventListener('click', async () => {
 // 規則本體抽到 ./import-sanitize.js（node 端 forcing spec 可 import），此處只綁 _t
 function sanitizeImport(raw) {
   return sanitizeImportImpl(raw, _t, SC);
+}
+
+// 匯入前留底 / 失敗退回。跟「套用伺服器的設定」的 snapshotSyncedSettings 同一個做法，
+// 差別只在涵蓋的 key：匯入檔可以帶跨裝置名單以外的項目，所以以「這次實際要寫的 key」為準。
+// 存在的 key 才會出現在留底裡，退回時才分得出「原本就沒有」（→ 移除）
+async function snapshotBeforeImport(keys) {
+  const localKeys = [...keys.filter((k) => LOCAL_SETTINGS_KEYS.includes(k)), ...CP_CREDENTIAL_KEYS];
+  const syncKeys = keys.filter((k) => !LOCAL_SETTINGS_KEYS.includes(k));
+  const [sync, local] = await Promise.all([
+    syncStore.get(syncKeys),
+    browser.storage.local.get(localKeys),
+  ]);
+  return { sync, local, syncKeys, localKeys };
+}
+async function restoreImportSnapshot({ sync, local, syncKeys, localKeys }) {
+  const missing = (keys, obj) => keys.filter((k) => !(k in obj));
+  await browser.storage.local.set(local);
+  await browser.storage.local.remove(missing(localKeys, local));
+  await syncStore.remove(missing(syncKeys, sync));
+  await syncStore.set(sync);
 }
 
 $('import-file').addEventListener('click', () => $('import-input').click());
@@ -2095,13 +2325,15 @@ $('import-input').addEventListener('change', async (e) => {
     // 子物件以「現值 ← 匯入值」逐欄合併後才寫入（code review 2026-11-15 O-2）：
     // sync.set 是整顆取代，匯入檔沒列的欄位不可因此被重設回預設
     await quiesceAutoSave();
-    const curSync = await browser.storage.sync.get(IMPORT_MERGE_KEYS);
+    const curSync = await syncStore.get(IMPORT_MERGE_KEYS);
     const merged = mergeImportOverCurrent(clean, curSync);
     // 2026-10-20 security review：baseUrl 換到不同 origin 時清掉既有自訂模型金鑰，
     // 避免匯入檔把使用者的 Bearer key 導到別的主機（規則見 importChangesCustomProviderOrigin）。
     // 2026-11-15 O-3：origin 會變時一律先跳確認並顯示新網址（不論有沒有金鑰）——端點一換，
     // 之後用自訂模型翻譯的頁面原文就送往新主機；取消 = 整份匯入不寫入
     let cpKeyClearedNote = '';
+    // 動到 storage 之前先留底（要寫入的每一項 + 可能被清掉的自訂模型憑證），失敗時退回
+    const beforeImport = await snapshotBeforeImport(Object.keys(merged));
     const curCp = curSync.customProvider;
     const curBaseUrl = (curCp && typeof curCp.baseUrl === 'string')
       ? curCp.baseUrl : DEFAULT_SETTINGS.customProvider.baseUrl;
@@ -2116,8 +2348,16 @@ $('import-input').addEventListener('change', async (e) => {
     }
     // 固定術語表 / 禁用詞走 local（批次 6）
     const { syncPart, localPart } = splitSettingsPatch(merged);
-    if (Object.keys(localPart).length > 0) await browser.storage.local.set(localPart);
-    if (Object.keys(syncPart).length > 0) await browser.storage.sync.set(syncPart);
+    try {
+      if (Object.keys(localPart).length > 0) await browser.storage.local.set(localPart);
+      if (Object.keys(syncPart).length > 0) await syncStore.set(syncPart);
+    } catch (err) {
+      // 寫到一半失敗（例如某一項超過同步空間的單項上限）：整份退回匯入前的樣子，
+      // 不留下「金鑰已清、術語表已換、其餘設定沒進去」的半套設定（2026-12-24 L-4）
+      await restoreImportSnapshot(beforeImport);
+      await load();
+      throw err;
+    }
     await load();
     const msg = warnings.length > 0
       ? _t('options.io.importPartial', { warnings: warnings.join('\n') })
@@ -2183,7 +2423,7 @@ async function runSettingsSync(fn) {
 /** 目前的值（存在的 key 才會出現在結果裡，復原時才分得出「原本就沒有」） */
 async function snapshotSyncedSettings() {
   const [sync, local] = await Promise.all([
-    browser.storage.sync.get(SETTINGS_SYNC_KEYS),
+    syncStore.get(SETTINGS_SYNC_KEYS),
     browser.storage.local.get([...LOCAL_SETTINGS_KEYS, ...CP_CREDENTIAL_KEYS]),
   ]);
   return { sync, local };
@@ -2193,8 +2433,8 @@ async function restoreSyncedSettings({ sync, local }) {
   const missing = (keys, obj) => keys.filter((k) => !(k in obj));
   await browser.storage.local.set(local);
   await browser.storage.local.remove(missing([...LOCAL_SETTINGS_KEYS, ...CP_CREDENTIAL_KEYS], local));
-  await browser.storage.sync.remove(missing(SETTINGS_SYNC_KEYS, sync));
-  await browser.storage.sync.set(sync);
+  await syncStore.remove(missing(SETTINGS_SYNC_KEYS, sync));
+  await syncStore.set(sync);
 }
 
 $('settings-sync-save').addEventListener('click', () => runSettingsSync(async () => {
@@ -2203,7 +2443,7 @@ $('settings-sync-save').addEventListener('click', () => runSettingsSync(async ()
   // 上次就是這台存的不必問；別台存的要讓使用者知道會蓋掉誰的
   if (remote.settings && !remote.isOwn
     && !confirm(_t('options.settingsSync.replaceConfirm', { device: remote.deviceName, time: fmtTime(remote.updatedAt) }))) return '';
-  const saved = await overlayLocalSettings(await browser.storage.sync.get(null));
+  const saved = await overlayLocalSettings(await syncStore.get(null));
   await settingsSyncRequest('SETTINGS_SYNC_SAVE', { settings: buildSyncSettings(saved), baseRevision: remote.revision });
   return _t('options.settingsSync.saved');
 }));
@@ -2229,9 +2469,9 @@ $('settings-sync-apply').addEventListener('click', () => runSettingsSync(async (
     if (endpointChanged) await browser.storage.local.remove(CP_CREDENTIAL_KEYS);
     const { syncPart, localPart } = splitSettingsPatch(merged);
     await browser.storage.local.set(localPart);
-    await browser.storage.sync.set(syncPart);
+    await syncStore.set(syncPart);
     await browser.storage.local.remove(reset.filter((k) => LOCAL_SETTINGS_KEYS.includes(k)));
-    await browser.storage.sync.remove(reset);
+    await syncStore.remove(reset);
   } catch (err) {
     // 寫到一半失敗（例如超過同步空間上限）：整份退回，不留下一半新一半舊的設定
     await restoreSyncedSettings(before);
@@ -3343,12 +3583,43 @@ $('usage-sync-disconnect').addEventListener('click', async () => {
 let logPollingTimer = null;
 let logLatestSeq = 0;
 let allLogs = [];          // 累積收到的全部 log entries
-// v1.8.56: dedup 用三元 key，因為 SW 重啟後 logSeq 會重置 → persisted 與新記憶體 buffer 的 seq
-// 可能撞號；改用 ISO timestamp + category + message 做穩定 key（同一筆 log 只會有一份）。
+// v1.8.56: dedup 不能只看 seq，因為 SW 重啟後 logSeq 會重置 → persisted 與新記憶體 buffer 的 seq
+// 可能撞號；用 timestamp + seq + category + message 做穩定 key（同一筆 log 只會有一份）。
+// seq 也要進 key：同一毫秒內同分類同訊息、只有 data 不同的兩筆（例如並行批次各記一筆
+// 「batch done」）是兩筆不同的紀錄，少了 seq 會被當成重複只顯示一筆（code review 2026-12-24 L-7）。
+// 同一筆紀錄在 persisted 與記憶體 buffer 兩邊的 t / seq 都相同，跨來源去重不受影響
 const _seenLogKeys = new Set();
 let _persistedLoaded = false;
 
-function logKey(entry) { return `${entry.t}|${entry.category}|${entry.message}`; }
+function logKey(entry) { return `${entry.t}|${entry.seq}|${entry.category}|${entry.message}`; }
+
+// 分類篩選下拉的選項跟著「實際出現過的分類」補齊：HTML 只列了常用的幾種，其餘分類
+//（update-check、exchange-rate 等）的紀錄看得到卻篩不出來（code review 2026-12-24 L-T6）。
+// 補上的選項：已知分類顯示 8 語名稱（data-i18n 一併掛上，介面語言切換時 applyI18n 會重翻）；
+// 表上沒有的分類顯示代號（與表格「分類」欄顯示的字相同）。分類字串來自 log 內容，
+// 只收代號形狀的值、設數量上限，並以 textContent 寫入
+const _LOG_CAT_OPTION_MAX = 40;
+const _LOG_CAT_I18N = {
+  'update-check': 'options.log.catUpdateCheck',
+  'exchange-rate': 'options.log.catExchangeRate',
+  'host-settings': 'options.log.catHostSettings',
+  scan: 'options.log.catScan',
+  summary: 'options.log.catSummary',
+  inject: 'options.log.catInject',
+  x: 'options.log.catX',
+};
+function ensureLogCategoryOption(category) {
+  if (typeof category !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(category)) return;
+  const select = $('log-category-filter');
+  if (!select || select.options.length >= _LOG_CAT_OPTION_MAX) return;
+  for (const opt of select.options) if (opt.value === category) return;
+  const opt = document.createElement('option');
+  opt.value = category;
+  const i18nKey = Object.prototype.hasOwnProperty.call(_LOG_CAT_I18N, category) ? _LOG_CAT_I18N[category] : null;
+  if (i18nKey) { opt.dataset.i18n = i18nKey; opt.textContent = _t(i18nKey); }
+  else opt.textContent = category;
+  select.appendChild(opt);
+}
 
 function appendLogs(entries) {
   let added = 0;
@@ -3357,6 +3628,7 @@ function appendLogs(entries) {
     if (_seenLogKeys.has(k)) continue;
     _seenLogKeys.add(k);
     allLogs.push(e);
+    ensureLogCategoryOption(e.category);
     added++;
   }
   if (allLogs.length > 2000) {
@@ -3386,6 +3658,7 @@ function stopLogPolling() {
 // v1.8.20: in-flight guard——SW 喚醒慢時 setInterval 不等上一輪，兩個 in-flight call
 // 共用同一 logLatestSeq 各自拿回相同 log → concat 兩次 → 表格出現重複行。
 let _fetchLogsInFlight = false;
+let _logSessionId = null;  // 背景這一輪 service worker 的識別碼（GET_LOGS 回應帶回），換了就代表重啟過
 async function fetchLogs() {
   if (_fetchLogsInFlight) return;
   _fetchLogsInFlight = true;
@@ -3402,11 +3675,25 @@ async function fetchLogs() {
         }
       } catch { /* 第一次失敗讓後續 polling 補，不阻斷 */ }
     }
-    const res = await browser.runtime.sendMessage({
+    // sessionId：背景每次啟動都不同的識別碼（lib/logger.js）。帶上次拿到的值回去，背景發現
+    // 對不上（service worker 重啟過、序號已從 0 重編）就不看 afterSeq，整個 buffer 從頭給——
+    // 重啟後到這次輪詢之間新紀錄不論多少筆都不會漏（appendLogs 會去重，不會重複顯示）
+    let res = await browser.runtime.sendMessage({
       type: 'GET_LOGS',
-      payload: { afterSeq: logLatestSeq },
+      payload: { afterSeq: logLatestSeq, sessionId: _logSessionId },
     });
     if (!res?.ok) return;
+    if (typeof res.sessionId === 'string' && res.sessionId) _logSessionId = res.sessionId;
+    // 背景 service worker 重啟後序號從 0 重新編（清除紀錄不會重編）。回來的最新序號比手上的
+    // 小 = 重啟過：用舊序號當門檻會把重啟後的前幾筆全濾掉，而且門檻一降回新序號，那幾筆就
+    // 再也拉不到。改成從頭重拉整個 buffer（appendLogs 會去重，不會重複顯示）。
+    // 這條只看序號，「重啟後新紀錄已經比重啟前還多」時看不出來——那種情況由上面的 sessionId 處理；
+    // 這條留著當背景沒回 sessionId 時的退路
+    if (logLatestSeq > 0 && typeof res.latestSeq === 'number' && res.latestSeq < logLatestSeq) {
+      logLatestSeq = 0;
+      res = await browser.runtime.sendMessage({ type: 'GET_LOGS', payload: { afterSeq: 0 } });
+      if (!res?.ok) return;
+    }
     // v1.8.14: 沒新 log 直接 return，不重 render（原本即使空也整表 innerHTML 一遍）
     if (!res.logs || res.logs.length === 0) {
       if (res.latestSeq) logLatestSeq = res.latestSeq;
@@ -3551,7 +3838,7 @@ function renderLogTable() {
       const dataJson = JSON.stringify(entry.data, null, 2);
       // v1.8.56 dedup 已知 SW 重啟後 seq 會撞號，DOM id 同理不能用裸 seq(persisted 與
       // 新 buffer 同 seq → 重複 id,toggle / openSet 還原會操作到錯誤的列)。改用與
-      // logKey 相同的穩定三元組 encode 成 id-safe 字串。
+      // logKey 相同的穩定 key encode 成 id-safe 字串。
       const dataId = `log-data-${encodeURIComponent(logKey(entry)).replace(/%/g, '_')}`;
       // v1.5.7: 「使用者手動展開過」或「搜尋只在 data 命中」兩種情況都展開
       const isOpen = openSet.has(dataId) || _searchHitInDataSet.has(entry);
